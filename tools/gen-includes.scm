@@ -33,14 +33,21 @@
 (define (read-library-form path)
   (call-with-input-file path read))
 
+;; The library an import set names: (only (hop ir) x) imports from (hop ir).
+(define (import-set-library import-set)
+  (if (and (pair? import-set)
+           (memq (car import-set) '(only except prefix rename)))
+      (import-set-library (cadr import-set))
+      import-set))
+
 ;; The body of (define-library <name> <decl> ...) is a list of decls such
-;; as (export ...), (import ...), (include ...); pull out the operands of
-;; every (import ...) decl.
+;; as (export ...), (import ...), (include ...); pull out the library of
+;; every import set of every (import ...) decl.
 (define (imported-libraries library-form)
   (apply append
          (map (lambda (decl)
                 (if (and (pair? decl) (eq? (car decl) 'import))
-                    (cdr decl)
+                    (map import-set-library (cdr decl))
                     '()))
               (cddr library-form))))
 
