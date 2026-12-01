@@ -521,6 +521,54 @@ assert_file_output \
   "100" \
   $'(define (sum4 a b c d) (+ a b c d))\n(sum4 10 20 30 40)'
 
+# --- Calls passing more than 8 values (argument bundles) -------------------
+# Past 7 arguments, a call's remaining values travel in a vector in x7 (see
+# the calling convention in hop/backend.sld), so no call, tail call or not,
+# ever passes anything on the stack.
+
+assert_file_output \
+  "file-bundle-self-tail" \
+  "105" \
+  $'(define (loop n a b c d e f h j)\n  (if (= n 0) j (loop (- n 1) a b c d e f h (+ j 1))))\n(loop 5 0 0 0 0 0 0 0 100)'
+
+# Each procedure tail-calls one with a different number of bundled values; a
+# million calls must run in constant stack.
+assert_file_output \
+  "file-bundle-mutual-tail" \
+  "1001000" \
+  $'(define (even9 n a b c d e f g h)\n  (if (= n 0) (+ h 1000) (odd10 (- n 1) a b c d e f g h (+ h 1))))\n(define (odd10 n a b c d e f g h i)\n  (if (= n 0) i (even9 (- n 1) a b c d e f g (+ i 1))))\n(even9 1000000 0 0 0 0 0 0 0 0)'
+
+# A bundle allocated on every iteration, with a heap small enough that most
+# of them take the slow path through a collection.
+assert_file_output \
+  "file-bundle-gc" \
+  "200010000" \
+  $'(define (loop n a b c d e f g h acc)\n  (if (= n 0) acc\n      (loop (- n 1) a b c d e f g (cons n (quote ())) (+ acc (car h)))))\n(loop 20000 0 0 0 0 0 0 0 (cons 1 (quote ())) 0)' \
+  65536
+
+# Closure calls: 8 arguments plus the closure need a bundle, which the runtime
+# unpacks; it bundles again for a closure whose captures and arguments
+# exceed 8. The vector hides the target from the closure analysis.
+assert_file_output \
+  "file-bundle-closure-tail" \
+  "37" \
+  $'(define (f a b c d e g h i) (+ a (+ b (+ c (+ d (+ e (+ g (+ h i))))))))\n(define box (make-vector 1 f))\n(define (call-it x) ((vector-ref box 0) x 2 3 4 5 6 7 8))\n(+ 1 (call-it 1))'
+
+assert_file_output \
+  "file-bundle-closure-captures" \
+  "265" \
+  $'(define (make k)\n  (lambda (a b c d e f g h i j) (+ k a b c d e f g h i j)))\n(define box (make-vector 1 (make 100)))\n(define (go x) ((vector-ref box 0) x 2 3 4 5 6 7 8 9 10))\n(+ (go 1) ((vector-ref box 0) 1 1 1 1 1 1 1 1 1 1))'
+
+assert_file_output \
+  "file-bundle-apply" \
+  "109" \
+  $'(define (f a b c d e g h i j k) (+ a (* 2 (+ b (+ c (+ d (+ e (+ g (+ h (+ i (+ j k)))))))))))\n(apply f (quote (1 2 3 4 5 6 7 8 9 10)))'
+
+assert_file_output \
+  "file-bundle-variadic" \
+  "11" \
+  $'(define (count . xs) (if (null? xs) 0 (+ 1 (apply count (cdr xs)))))\n(define box (make-vector 1 count))\n((vector-ref box 0) 1 2 3 4 5 6 7 8 9 10 11)'
+
 # --- Multi-file build (define-library / import / separate compilation) ----
 # Exercises build-linked-program end to end: a library unit and a program
 # unit that imports it, compiled separately and linked together via a

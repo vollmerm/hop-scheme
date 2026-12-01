@@ -124,6 +124,7 @@ hop_value hop_alloc_pair(hop_value car, hop_value cdr);
 hop_value hop_car(hop_value pair_value);
 hop_value hop_cdr(hop_value pair_value);
 hop_value hop_alloc_vector(hop_value length, hop_value fill);
+hop_value hop_alloc_vector_of(int64_t count, hop_value *elements);
 hop_value hop_vector_length(hop_value vec_value);
 hop_value hop_vector_ref(hop_value vec_value, hop_value index);
 hop_value hop_vector_set(hop_value vec_value, hop_value index, hop_value new_value);
@@ -159,7 +160,7 @@ hop_value hop_call_4(hop_value arg0, hop_value arg1, hop_value arg2, hop_value a
 hop_value hop_call_5(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value closure_value);
 hop_value hop_call_6(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value closure_value);
 hop_value hop_call_7(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value closure_value);
-hop_value hop_call_8(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value arg7, hop_value closure_value);
+hop_value hop_call_bundled(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value bundle);
 hop_value hop_tail_call_0(hop_value closure_value);
 hop_value hop_tail_call_1(hop_value arg0, hop_value closure_value);
 hop_value hop_tail_call_2(hop_value arg0, hop_value arg1, hop_value closure_value);
@@ -167,8 +168,8 @@ hop_value hop_tail_call_3(hop_value arg0, hop_value arg1, hop_value arg2, hop_va
 hop_value hop_tail_call_4(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value closure_value);
 hop_value hop_tail_call_5(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value closure_value);
 hop_value hop_tail_call_6(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value closure_value);
+hop_value hop_tail_call_bundled(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value bundle);
 hop_value hop_tail_call_7(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value closure_value);
-hop_value hop_tail_call_8(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3, hop_value arg4, hop_value arg5, hop_value arg6, hop_value arg7, hop_value closure_value);
 
 /*
  * apply's argument count is only known once the spread list is walked at

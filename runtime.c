@@ -490,6 +490,23 @@ hop_value hop_alloc_vector(hop_value length_val, hop_value fill) {
     return hop_tag_pointer(vector, HOP_VECTOR_TAG);
 }
 
+/*
+ * The slow path of a compiled call's inline bundle allocation (see the calling
+ * convention in hop/backend.sld): a vector of count elements, which the caller
+ * left in its outgoing-argument area. The collector updates them in place as
+ * roots, so the vector gets their post-GC values.
+ */
+hop_value hop_alloc_vector_of(int64_t count, hop_value *elements) {
+    hop_value *vector = hop_alloc_words((size_t)(1 + count), elements, (size_t)count);
+    int64_t i;
+
+    vector[0] = (hop_value)hop_make_header(HOP_OBJ_VECTOR, (hop_word)count);
+    for (i = 0; i < count; i++) {
+        vector[1 + i] = elements[i];
+    }
+    return hop_tag_pointer(vector, HOP_VECTOR_TAG);
+}
+
 hop_value hop_vector_length(hop_value vec_value) {
     hop_value *vec = hop_expect_pointer_tag(vec_value, HOP_VECTOR_TAG, "vector-length expected vector");
     hop_expect_object_type(vec, HOP_OBJ_VECTOR, "vector-length expected vector");
@@ -774,17 +791,59 @@ typedef hop_value (*hop_fun_7_1)(hop_value, hop_value, hop_value, hop_value, hop
 typedef hop_value (*hop_fun_8_0)(hop_value, hop_value, hop_value, hop_value, hop_value, hop_value, hop_value, hop_value);
 
 /*
+ * The most values (captures, then arguments) an indirect call may pass, and
+ * the rooted buffer a call passing more than 8 builds its bundle from.
+ */
+#define HOP_MAX_CALL_VALUES 64
+static hop_value hop_temp_call_roots[HOP_MAX_CALL_VALUES];
+
+/*
+ * A procedure with more than 8 native parameters takes the first 7 in
+ * registers and the rest in a vector, its bundle, as its 8th (see the calling
+ * convention in hop/backend.sld). env and args may point into the heap or into
+ * another scratch buffer, so they are copied into hop_temp_call_roots before
+ * the bundle is allocated; the copy is the only thing read afterward.
+ */
+static hop_value hop_dispatch_bundled_call(void *code, int64_t env_count,
+                                           hop_value *env, hop_value *args, int64_t argc) {
+    hop_value *roots = hop_temp_call_roots;
+    int64_t count = env_count + argc;
+    int64_t bundled = count - 7;
+    hop_value *bundle;
+    int64_t i;
+
+    if (count > HOP_MAX_CALL_VALUES) {
+        hop_panic("too many arguments in an indirect call");
+    }
+    for (i = 0; i < env_count; i++) {
+        roots[i] = env[i];
+    }
+    for (i = 0; i < argc; i++) {
+        roots[env_count + i] = args[i];
+    }
+    bundle = hop_alloc_words((size_t)(1 + bundled), roots, (size_t)count);
+    bundle[0] = (hop_value)hop_make_header(HOP_OBJ_VECTOR, (hop_word)bundled);
+    for (i = 0; i < bundled; i++) {
+        bundle[1 + i] = roots[7 + i];
+    }
+    return ((hop_fun_8_0)code)(roots[0], roots[1], roots[2], roots[3], roots[4], roots[5],
+                               roots[6], hop_tag_pointer(bundle, HOP_VECTOR_TAG));
+}
+
+/*
  * Shared indirect-invocation primitive, reused by hop_call_N's variadic
- * branch below and by hop_apply. A variadic closure's underlying native
- * function has the exact same C shape as an ordinary (env_count, argc)-ary
- * function -- the trailing "argument" just happens to already be a
- * cons-list value -- so no new typedefs are needed here: this covers
- * exactly the same env_count+argc<=8 region the hop_fun_* typedefs above
- * already cover (the same ceiling hop_call_N already has), and panics
- * outside it exactly like their default: cases do.
+ * branch below, by hop_call_bundled and by hop_apply. A variadic closure's
+ * underlying native function has the exact same C shape as an ordinary
+ * (env_count, argc)-ary function -- the trailing "argument" just happens to
+ * already be a cons-list value -- so no new typedefs are needed here. Up to 8
+ * values go straight through the hop_fun_* typedefs above; past that, the
+ * call takes a bundle, like every compiled call does.
  */
 static hop_value hop_dispatch_flat_call(void *code, int64_t env_count,
                                         hop_value *env, hop_value *args, int64_t argc) {
+    if (env_count + argc > 8) {
+        return hop_dispatch_bundled_call(code, env_count, env, args, argc);
+    }
     switch (argc) {
     case 0:
         switch (env_count) {
@@ -876,7 +935,7 @@ static hop_value hop_dispatch_flat_call(void *code, int64_t env_count,
  * Scratch buffer for building a variadic call's rest-list and (for
  * hop_apply) its fully-flattened argument list. Sized generously relative
  * to the existing HOP_MAX_CLOSURE_ENV=16 capture ceiling and the
- * env_count+argc<=8 dispatch ceiling above; exceeding it panics, mirroring
+ * HOP_MAX_CALL_VALUES dispatch ceiling above; exceeding it panics, mirroring
  * how hop_alloc_closure_n already panics past HOP_MAX_CLOSURE_ENV. Reused
  * (not held concurrently) by hop_invoke_variadic_closure and hop_apply --
  * both run to completion, including every allocation, before returning.
@@ -896,16 +955,14 @@ static hop_value hop_invoke_variadic_closure(hop_value closure_value, hop_value 
     int64_t env_count;
     void *code;
     hop_value rest;
-    hop_value fixed_and_rest[9];
+    hop_value fixed_and_rest[HOP_MAX_CALL_VALUES];
     int64_t i;
 
     if (argc < k) {
         hop_panic("procedure called with too few arguments");
     }
-    /* hop_dispatch_flat_call itself cannot dispatch a combined
-     * env_count+argc beyond 8; check k here too so a large k can never
-     * overrun the fixed-size fixed_and_rest buffer below. */
-    if (k + 1 > 8) {
+    /* Keeps the fixed arguments and the rest list within fixed_and_rest. */
+    if (k + 1 > HOP_MAX_CALL_VALUES) {
         hop_panic("procedure has too many fixed parameters for indirect variadic dispatch");
     }
     if (argc > HOP_MAX_VARIADIC_ARGS - 2) {
@@ -1186,30 +1243,6 @@ hop_value hop_call_7(hop_value arg0,
     }
 }
 
-hop_value hop_call_8(hop_value arg0,
-                     hop_value arg1,
-                     hop_value arg2,
-                     hop_value arg3,
-                     hop_value arg4,
-                     hop_value arg5,
-                     hop_value arg6,
-                     hop_value arg7,
-                     hop_value closure_value) {
-    hop_value *closure = hop_as_closure(closure_value);
-    if (hop_closure_is_variadic(closure)) {
-        hop_value args[8] = {arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7};
-        return hop_invoke_variadic_closure(closure_value, args, 8);
-    }
-    hop_check_ordinary_arity(closure, 8);
-    hop_value *env = hop_closure_env(closure);
-    switch (hop_closure_env_count(closure)) {
-    case 0:
-        return ((hop_fun_0_8)hop_closure_code(closure))(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
-    default:
-        hop_panic("unsupported closure env count for hop_call_8");
-    }
-}
-
 hop_value hop_tail_call_0(hop_value closure_value) {
     return hop_call_0(closure_value);
 }
@@ -1267,18 +1300,6 @@ hop_value hop_tail_call_7(hop_value arg0,
     return hop_call_7(arg0, arg1, arg2, arg3, arg4, arg5, arg6, closure_value);
 }
 
-hop_value hop_tail_call_8(hop_value arg0,
-                          hop_value arg1,
-                          hop_value arg2,
-                          hop_value arg3,
-                          hop_value arg4,
-                          hop_value arg5,
-                          hop_value arg6,
-                          hop_value arg7,
-                          hop_value closure_value) {
-    return hop_call_8(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, closure_value);
-}
-
 /*
  * apply's spread argument count is only known once list_arg is walked here
  * at run time -- even when its target closure is statically known at the
@@ -1289,6 +1310,51 @@ hop_value hop_tail_call_8(hop_value arg0,
  * the call site; list_arg is apply's final, user-supplied argument and
  * must be a proper list.
  */
+/*
+ * A compiled closure call passing more than 8 values: its arguments, then the
+ * closure. The first 7 arrive in registers and the rest in bundle, whose last
+ * element is the closure.
+ */
+hop_value hop_call_bundled(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3,
+                           hop_value arg4, hop_value arg5, hop_value arg6,
+                           hop_value bundle_value) {
+    hop_value *bundle = hop_expect_pointer_tag(bundle_value, HOP_VECTOR_TAG,
+                                               "call: malformed argument bundle");
+    int64_t bundled = (int64_t)hop_header_aux((hop_word)bundle[0]);
+    int64_t argc = 7 + bundled - 1;
+    hop_value closure_value = bundle[bundled];
+    hop_value args[HOP_MAX_CALL_VALUES];
+    hop_value *closure;
+    int64_t i;
+
+    if (argc > HOP_MAX_CALL_VALUES) {
+        hop_panic("too many arguments in an indirect call");
+    }
+    args[0] = arg0;
+    args[1] = arg1;
+    args[2] = arg2;
+    args[3] = arg3;
+    args[4] = arg4;
+    args[5] = arg5;
+    args[6] = arg6;
+    for (i = 7; i < argc; i++) {
+        args[i] = bundle[1 + (i - 7)];
+    }
+    closure = hop_as_closure(closure_value);
+    if (hop_closure_is_variadic(closure)) {
+        return hop_invoke_variadic_closure(closure_value, args, argc);
+    }
+    hop_check_ordinary_arity(closure, argc);
+    return hop_dispatch_flat_call(hop_closure_code(closure), hop_closure_env_count(closure),
+                                  hop_closure_env(closure), args, argc);
+}
+
+hop_value hop_tail_call_bundled(hop_value arg0, hop_value arg1, hop_value arg2, hop_value arg3,
+                                hop_value arg4, hop_value arg5, hop_value arg6,
+                                hop_value bundle_value) {
+    return hop_call_bundled(arg0, arg1, arg2, arg3, arg4, arg5, arg6, bundle_value);
+}
+
 hop_value hop_apply(hop_value closure_value, hop_value leading_list, hop_value list_arg) {
     hop_value *closure;
     int64_t argc, k, env_count, i;
@@ -1348,7 +1414,7 @@ hop_value hop_apply(hop_value closure_value, hop_value leading_list, hop_value l
     if (argc < k) {
         hop_panic("apply: too few arguments for variadic procedure");
     }
-    if (k + 1 > 8) {
+    if (k + 1 > HOP_MAX_CALL_VALUES) {
         hop_panic("procedure has too many fixed parameters for indirect variadic dispatch");
     }
 
@@ -1367,7 +1433,7 @@ hop_value hop_apply(hop_value closure_value, hop_value leading_list, hop_value l
     env_count = hop_closure_env_count(closure);
     code = hop_closure_code(closure);
     {
-        hop_value fixed_and_rest[9];
+        hop_value fixed_and_rest[HOP_MAX_CALL_VALUES];
         for (i = 0; i < k; i++) {
             fixed_and_rest[i] = hop_temp_variadic_roots[1 + i];
         }

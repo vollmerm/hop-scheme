@@ -1162,8 +1162,8 @@
                            (outer (+ i 1) (+ (car r) (car (cdr r)))))))))
      (outer 0 0)))
 
-;; Non-tail calls passing 10 arguments, the last two on the stack. The frame's
-;; outgoing area must sit below the saved registers, not over them.
+;; Non-tail calls passing 10 arguments: the last three travel in a bundle,
+;; which the callee unpacks on entry.
 (define test150
   '(letrec ((g (lambda (a b c d e f h i j k)
                  (if (= a 0) (+ j k) (g (- a 1) b c d e f h i j k))))

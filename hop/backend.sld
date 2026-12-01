@@ -28,7 +28,7 @@
           (scheme process-context)
           (hop compat)
           (hop match)
-          (only (srfi 1) iota)
+          (only (srfi 1) drop iota take)
           (only (srfi 69) make-hash-table hash-table-set! hash-table-ref
                 hash-table-ref/default hash-table-exists?
                 hash-table-delete! hash-table-size)
@@ -59,8 +59,8 @@
   (root-homes machine-procedure-root-homes)
   (frame-slots machine-procedure-frame-slots)
   (used-registers machine-procedure-used-registers)
-  ;; words at the bottom of the frame for outgoing stack arguments and spilled
-  ;; closure captures; set by finalization
+  ;; words at the bottom of the frame where runtime helpers read values from
+  ;; memory (see outgoing-words-written); set by finalization
   (outgoing-words machine-procedure-outgoing-words))
 
 ;; proc with its blocks replaced.
@@ -82,40 +82,65 @@
 (define aarch64-callee-saved '(x19 x20 x21 x22 x23 x24 x25 x26 x27 x28))
 (define gc-frame-header-bytes 16)
 
-;;; ── Backend utility helpers ────────────────────────────────────────────────
+;;; ── Calling convention ─────────────────────────────────────────────────────
+;;;
+;;; Every value a call passes travels in a register. A call passing more values
+;;; than there are argument registers puts the first seven in x0-x6 and the
+;;; rest, in order, in a vector in x7: the bundle. The caller allocates the
+;;; bundle; a known callee unpacks it on entry, and for a closure call the
+;;; runtime does (hop_call_bundled). With nothing on the stack, a tail call
+;;; never has to pass more than its caller received room for.
+;;;
+;;; The values of a closure call are its arguments followed by the closure.
 
-(define (arg-location index)
-  (if (< index (length aarch64-arg-registers))
-      `(arg-register ,(list-ref aarch64-arg-registers index))
-      `(stack-arg ,(- index (length aarch64-arg-registers)))))
+;; The most values a bundle may hold: an inline allocation's size and header
+;; are immediates.
+(define max-bundle-size 255)
 
+;; Where each of count values passed by a call is: (arg-register r), or
+;; (bundle-element k) for the k-th value in the bundle.
+(define (argument-locations count)
+  (let ((registers (length aarch64-arg-registers)))
+    (define (register index) `(arg-register ,(list-ref aarch64-arg-registers index)))
+    (if (<= count registers)
+        (map register (iota count))
+        (append (map register (iota (- registers 1)))
+                (map (lambda (k) `(bundle-element ,k))
+                     (iota (- count (- registers 1))))))))
+
+;; The register that carries the bundle.
+(define bundle-register (list-ref aarch64-arg-registers (- (length aarch64-arg-registers) 1)))
+
+;; ((param location) ...) for a procedure's parameters.
 (define (make-param-locations params)
-  (let loop ((rest params) (index 0) (result '()))
-    (if (null? rest)
-        (reverse result)
-        (loop (cdr rest)
-              (+ index 1)
-              (cons (list (car rest) (arg-location index)) result)))))
+  (map list params (argument-locations (length params))))
+
+;; The instructions that build the bundle for a call passing operands, if it
+;; needs one, and the operands it then passes in registers, as two values.
+(define (bundle-operands operands)
+  (let ((registers (length aarch64-arg-registers)))
+    (if (<= (length operands) registers)
+        (values '() operands)
+        (let ((in-registers (take operands (- registers 1)))
+              (bundled (drop operands (- registers 1)))
+              (bundle (fresh-bundle-name)))
+          (when (> (length bundled) max-bundle-size)
+            (error "call passes too many arguments" (length operands)))
+          (values (list `(alloc-vector-of ,bundle ,@bundled))
+                  (append in-registers (list bundle)))))))
+
+(define bundle-count 0)
+(define (fresh-bundle-name)
+  (set! bundle-count (+ bundle-count 1))
+  (string->symbol (string-append "arg-bundle~" (number->string bundle-count))))
 
 (define (stack-align n)
   (* 16 (quotient (+ n 15) 16)))
 
-;; The words of the outgoing-argument area at the bottom of the frame that
-;; instr writes: the arguments a call passes beyond the argument registers, and
-;; the captures emit-alloc-closure(-variadic) spills there.
-(define (call-stack-arg-count instr)
-  (define (beyond-registers args)
-    (max 0 (- (length args) (length aarch64-arg-registers))))
+;; The words of the outgoing area at the bottom of the frame that instr writes:
+;; the values a runtime helper reads from memory rather than registers.
+(define (outgoing-words-written instr)
   (match instr
-    (((or 'call 'call-known) _ _ . args) (beyond-registers args))
-    (((or 'tail-call 'tail-call-known) _ . args) (beyond-registers args))
-    ;; call-apply/tail-call-apply always carry exactly 3 fixed operands
-    ;; (closure, leading-list, list-arg), well under the register budget --
-    ;; no stack args needed regardless of how many leading args or how long
-    ;; the spread list is, since both were already consed into ordinary
-    ;; list values before the call (see (hop pass tac)). call-callcc and
-    ;; tail-call-callcc likewise carry exactly 1 operand (the procedure).
-    ;;
     ;; emit-alloc-closure takes its general path, which writes the captures
     ;; to the outgoing area, once there are more than 3 of them.
     (('alloc-closure _ _ _ . captures)
@@ -123,6 +148,8 @@
        (if (> count 3) count 0)))
     ;; emit-alloc-closure-variadic always takes the general path.
     (('alloc-closure-variadic _ _ _ . captures) (length captures))
+    ;; the slow path of emit-alloc-vector-of passes the elements there
+    (('alloc-vector-of _ . elements) (length elements))
     (_ 0)))
 
 ;;; ── Step 1: Instruction Selection ─────────────────────────────────────────
@@ -153,24 +180,45 @@
     (('closure-env-ref env slot) `(load-closure-env ,dst ,env ,slot))
     (('make-closure . fields) `(alloc-closure ,dst ,@fields))
     (('make-variadic-closure . fields) `(alloc-closure-variadic ,dst ,@fields))
-    (('closure-call . operands) `(call ,dst ,@operands))
-    (('direct-call . operands) `(call-known ,dst ,@operands))
     (('apply-call . operands) `(call-apply ,dst ,@operands))
     (('callcc-call . operands) `(call-callcc ,dst ,@operands))
     (((or 'cons 'car 'cdr 'pair? 'null?) . _)
      (error "should have been canonicalized before instruction selection" rhs))
     (_ (error "Unknown assignment rhs during instruction selection" rhs))))
 
+;; head followed by the values a call passes, after bundling them: the
+;; instructions building the bundle, then (head ... operand ...).
+(define (select-call head values)
+  (let-values (((setup operands) (bundle-operands values)))
+    (append setup (list (append head operands)))))
+
+;; A closure call, which passes its arguments and then the closure. When they
+;; need a bundle, the runtime unpacks it and calls the closure.
+(define (select-closure-call dst closure args)
+  (let ((tail? (not dst)))
+    (if (<= (+ (length args) 1) (length aarch64-arg-registers))
+        (list (if tail?
+                  `(tail-call ,closure ,@args)
+                  `(call ,dst ,closure ,@args)))
+        (select-call (if tail?
+                         '(tail-call-known hop_tail_call_bundled)
+                         `(call-known ,dst hop_call_bundled))
+                     (append args (list closure))))))
+
 ;; The machine instructions for one TAC instruction.
 (define (select-machine-instruction instr)
   (match instr
     (('label _) '())
+    (('assign dst ('direct-call label . args))
+     (select-call `(call-known ,dst ,label) args))
+    (('assign dst ('closure-call closure . args))
+     (select-closure-call dst closure args))
     (('assign dst rhs) (list (select-assignment dst rhs)))
     (('if test then-label else-label) (list `(branch-if ,test ,then-label ,else-label)))
     (('goto target) (list `(jump ,target)))
     (('return value) (list `(ret ,value)))
-    (('tail-call . operands) (list `(tail-call ,@operands)))
-    (('direct-tail-call . operands) (list `(tail-call-known ,@operands)))
+    (('tail-call closure . args) (select-closure-call #f closure args))
+    (('direct-tail-call label . args) (select-call `(tail-call-known ,label) args))
     (('tail-apply-call . operands) (list `(tail-call-apply ,@operands)))
     (('tail-callcc-call . operands) (list `(tail-call-callcc ,@operands)))
     (('set-box! box value) (list `(store-box ,box ,value)))
@@ -281,6 +329,7 @@
   (instruction store-global datum use)
   (instruction alloc-closure def datum datum . use)          ; label, arity, captures
   (instruction alloc-closure-variadic def datum datum . use) ; label, fixed count, captures
+  (instruction alloc-vector-of def . use)                    ; the elements
   (instruction call def use . use)
   (instruction call-known def datum . use)
   (instruction call-apply def use use use)
@@ -864,7 +913,7 @@
   ;; values have nothing left to be reloaded into) by the time the actual
   ;; jump executes, so there is nothing in this frame left to sync.
   (match instr
-    (((or 'alloc-box 'alloc-pair 'alloc-vector 'alloc-closure
+    (((or 'alloc-box 'alloc-pair 'alloc-vector 'alloc-vector-of 'alloc-closure
           'alloc-closure-variadic 'call 'call-known 'call-apply 'call-callcc)
       . _)
      #t)
@@ -1049,7 +1098,7 @@
                used-registers
                0))))))))
 
-(define (max-outgoing-stack-args blocks)
+(define (max-outgoing-words blocks)
   (let block-loop ((remaining blocks) (best 0))
     (if (null? remaining)
         best
@@ -1059,7 +1108,7 @@
               (block-loop (cdr remaining) block-best)
               (instr-loop (cdr instrs)
                           (max block-best
-                               (call-stack-arg-count (car instrs)))))))))
+                               (outgoing-words-written (car instrs)))))))))
 
 ;; Bytes in a frame: the GC header, the root slots, the saved registers and the
 ;; outgoing area.
@@ -1073,22 +1122,22 @@
               (machine-procedure-used-registers proc)
               (machine-procedure-outgoing-words proc)))
 
+;; Moves the values a call passes into the argument registers. Selection has
+;; bundled any call that passes more values than there are registers.
 (define (lower-arg-moves operands)
-  (let loop ((rest operands) (index 0) (result '()))
-    (if (null? rest)
-        (reverse result)
-        (loop (cdr rest)
-              (+ index 1)
-              (cons `(move-out ,(arg-location index) ,(car rest))
-                    result)))))
+  (when (> (length operands) (length aarch64-arg-registers))
+    (error "call passes more values than there are argument registers" operands))
+  (map (lambda (operand location) `(move-out ,location ,operand))
+       operands
+       (argument-locations (length operands))))
 
 ;;; ── Step 3: ABI Finalization ───────────────────────────────────────────────
 
 ;;; The instructions finalization leaves for the peephole passes and the
 ;;; emitter. Calls and returns are spelled out: arguments go into place with
 ;;; move-out, and setting up and tearing down the frame are instructions of
-;;; their own. Every operand is now a home ((register r), (arg-register r),
-;;; (stack-slot i) or (stack-arg i)) or a literal.
+;;; their own. Every operand is now a home ((register r), (stack-slot i)), an
+;;; argument location ((arg-register r), (bundle-element k)) or a literal.
 (define-instruction-set final-instruction
   (instruction allocate-frame datum)          ; frame size in bytes
   (instruction save-callee-saved datum)       ; the registers
@@ -1122,6 +1171,7 @@
   (instruction store-global datum use)
   (instruction alloc-closure def datum datum . use)
   (instruction alloc-closure-variadic def datum datum . use)
+  (instruction alloc-vector-of def . use)
   (instruction call-indirect datum)           ; argument count
   (instruction call-label datum)              ; procedure label
   (terminator tail-call-indirect datum)
@@ -1144,16 +1194,13 @@
   (match instr
     (('move-in dst location) (list `(move ,dst ,location)))
     (('call dst closure . args)
-     (append (lower-arg-moves args)
-             (list `(move-out ,(arg-location (length args)) ,closure)
-                   `(call-indirect ,(length args))
-                   (result dst))))
+     (append (lower-arg-moves (append args (list closure)))
+             (list `(call-indirect ,(length args)) (result dst))))
     (('call-known dst proc-name . args)
      (append (lower-arg-moves args)
              (list `(call-label ,proc-name) (result dst))))
     (('tail-call closure . args)
-     (append (lower-arg-moves args)
-             (list `(move-out ,(arg-location (length args)) ,closure))
+     (append (lower-arg-moves (append args (list closure)))
              (leave-frame `(tail-call-indirect ,(length args)))))
     (('tail-call-known proc-name . args)
      (append (lower-arg-moves args)
@@ -1194,7 +1241,7 @@
   ;; The outgoing area is sized here, from the calls, since finalization
   ;; turns them into moves.
   (let* ((saved-registers (machine-procedure-used-registers proc))
-         (outgoing-words (max-outgoing-stack-args (machine-procedure-blocks proc)))
+         (outgoing-words (max-outgoing-words (machine-procedure-blocks proc)))
          (stack-size (frame-size (machine-procedure-frame-slots proc)
                                  saved-registers
                                  outgoing-words))
@@ -1306,21 +1353,11 @@
 
 ;; (move a b) immediately followed by (move b a) leaves both unchanged, so
 ;; the second is dropped. Allocation already removes (move a a).
-(define (stack-arg-operand? operand)
-  (match operand
-    (('stack-arg _) #t)
-    (_ #f)))
-
 ;; True when instr moves back what prev just moved.
 (define (undoes-move? prev instr)
   (match (list prev instr)
     ((((or 'move 'move-out) a b) ((or 'move 'move-out) b* a*))
-     (and (equal? a a*)
-          (equal? b b*)
-          ;; a stack-arg is read from the incoming area but written to the
-          ;; outgoing one, so the pair is not a round trip
-          (not (stack-arg-operand? a))
-          (not (stack-arg-operand? b))))
+     (and (equal? a a*) (equal? b b*)))
     (_ #f)))
 
 (define (drop-redundant-moves instrs)
@@ -1603,12 +1640,6 @@
 (define (procedure-outgoing-bytes proc)
   (* 8 (machine-procedure-outgoing-words proc)))
 
-(define (procedure-outgoing-base proc)
-  0)
-
-(define (incoming-stack-arg-offset index)
-  (+ 16 (* 8 index)))
-
 (define (stack-slot-offset proc index)
   (+ (procedure-outgoing-bytes proc)
      (procedure-saved-bytes proc)
@@ -1746,11 +1777,11 @@
                     (string-append "    ldr " target ", [sp, #"
                                    (number->string (stack-slot-offset proc index))
                                    "]")))
-    (('stack-arg index)
-     (emit-asm-line port
-                    (string-append "    ldr " target ", [x29, #"
-                                   (number->string (incoming-stack-arg-offset index))
-                                   "]")))
+    (('bundle-element k)
+     (emit-asm-line port (string-append "    sub x9, " (symbol->string bundle-register)
+                                        ", #" (number->string vector-tag)))
+     (emit-asm-line port (string-append "    ldr " target ", [x9, #"
+                                        (number->string (* 8 (+ k 1))) "]")))
     (_ (error "Unsupported source operand in assembly emission" operand))))
 
 (define (emit-store-operand port source operand proc)
@@ -1764,12 +1795,6 @@
      (emit-asm-line port
                     (string-append "    str " source ", [sp, #"
                                    (number->string (stack-slot-offset proc index))
-                                   "]")))
-    (('stack-arg index)
-     (emit-asm-line port
-                    (string-append "    str " source ", [sp, #"
-                                   (number->string
-                                    (+ (procedure-outgoing-base proc) (* 8 index)))
                                    "]")))
     (_ (error "Unsupported destination operand in assembly emission" operand))))
 
@@ -1982,54 +2007,95 @@
      (emit-fixnum-guard port helper a b proc)
      (emit-checked-binop-fast port op dst a b proc))))
 
-;; Pair allocation. The fast path bumps the runtime heap's alloc_ptr (struct
+;; Inline allocation. The fast path bumps the runtime heap's alloc_ptr (struct
 ;; hop_heap in runtime.c, exported as hop_runtime_heap: alloc_ptr at +24,
-;; alloc_limit at +32) and writes the header, car and cdr; when the pair does not
-;; fit, a stub calls hop_alloc_pair, which collects, and rejoins after the
-;; allocation. The heap is initialized lazily and starts with both pointers 0, so
-;; the first allocation always takes the stub. The GC root syncs and reloads
-;; around the instruction are unchanged: alloc-pair is still a safepoint.
-;; HOP_ALLOC_COUNT=0 leaves out the counter the inline path bumps for HOP_STATS.
-(define pair-object-type 2)  ; HOP_OBJ_PAIR in runtime.c, with no header aux bits
+;; alloc_limit at +32) and writes the header and fields; when the object does
+;; not fit, a stub calls a runtime allocator, which collects, and rejoins after
+;; the allocation. The heap is initialized lazily and starts with both pointers
+;; 0, so the first allocation always takes the stub. The GC root syncs and
+;; reloads around the instruction are unchanged: it is still a safepoint.
+;; HOP_ALLOC_COUNT=0 leaves out the counter the inline pair path bumps for
+;; HOP_STATS.
+(define pair-object-type 2)    ; HOP_OBJ_PAIR in runtime.c, with no header aux bits
+(define vector-object-type 4)  ; HOP_OBJ_VECTOR; the header's aux bits hold the length
+(define header-aux-shift 8)
 
 (define (alloc-count-enabled?)
   (not (equal? (get-environment-variable "HOP_ALLOC_COUNT") "0")))
 
-(define (emit-inline-alloc-pair port dst car-operand cdr-operand proc)
+;; Allocates the object with header word header and fields, tags it with tag,
+;; and stores it to dst. slow-call emits the runtime call that allocates it
+;; when the heap is full, leaving the tagged object in x0. counter, unless #f,
+;; is the statistics counter the fast path bumps.
+(define (emit-inline-alloc port dst header tag fields slow-call counter proc)
   (let* ((target (result-register dst "x10"))
+         (bytes (* 8 (+ 1 (length fields))))
          (back (new-local-label! "Lback"))
          (slow (new-slow-stub!
                 (lambda ()
-                  (emit-load-operand port "x0" car-operand proc)
-                  (emit-load-operand port "x1" cdr-operand proc)
-                  (emit-asm-line port "    bl _hop_alloc_pair")
+                  (slow-call)
                   (emit-asm-line port (string-append "    mov " target ", x0"))
                   (emit-asm-line port (string-append "    b " back))))))
     (emit-asm-line port "    adrp x9, _hop_runtime_heap@PAGE")
     (emit-asm-line port "    add x9, x9, _hop_runtime_heap@PAGEOFF")
     (emit-asm-line port "    ldp x10, x11, [x9, #24]")
-    (emit-asm-line port "    add x12, x10, #24")
+    (emit-asm-line port (string-append "    add x12, x10, #" (number->string bytes)))
     (emit-asm-line port "    cmp x12, x11")
     (emit-asm-line port (string-append "    b.hi " slow))
     (emit-asm-line port "    str x12, [x9, #24]")
-    (when (alloc-count-enabled?)
-      (emit-asm-line port "    adrp x13, _hop_stat_inline_pairs@PAGE")
-      (emit-asm-line port "    add x13, x13, _hop_stat_inline_pairs@PAGEOFF")
+    (when (and counter (alloc-count-enabled?))
+      (emit-asm-line port (string-append "    adrp x13, " counter "@PAGE"))
+      (emit-asm-line port (string-append "    add x13, x13, " counter "@PAGEOFF"))
       (emit-asm-line port "    ldr x14, [x13]")
       (emit-asm-line port "    add x14, x14, #1")
       (emit-asm-line port "    str x14, [x13]"))
-    (emit-asm-line port (string-append "    mov x11, #" (number->string pair-object-type)))
+    (emit-asm-line port (string-append "    mov x11, #" (number->string header)))
     (emit-asm-line port "    str x11, [x10]")
-    (emit-asm-line port (string-append "    str "
-                                       (operand-source port car-operand "x13" proc)
-                                       ", [x10, #8]"))
-    (emit-asm-line port (string-append "    str "
-                                       (operand-source port cdr-operand "x14" proc)
-                                       ", [x10, #16]"))
+    (for-each (lambda (field index)
+                (emit-asm-line port (string-append
+                                     "    str "
+                                     (operand-source port field
+                                                     (if (even? index) "x13" "x14")
+                                                     proc)
+                                     ", [x10, #" (number->string (* 8 (+ index 1))) "]")))
+              fields
+              (iota (length fields)))
     (emit-asm-line port (string-append "    add " target ", x10, #"
-                                       (number->string pair-tag)))
+                                       (number->string tag)))
     (emit-asm-line port (string-append back ":"))
     (store-result port target dst proc)))
+
+(define (emit-inline-alloc-pair port dst car-operand cdr-operand proc)
+  (emit-inline-alloc port dst pair-object-type pair-tag (list car-operand cdr-operand)
+                     (lambda ()
+                       (emit-load-operand port "x0" car-operand proc)
+                       (emit-load-operand port "x1" cdr-operand proc)
+                       (emit-asm-line port "    bl _hop_alloc_pair"))
+                     "_hop_stat_inline_pairs"
+                     proc))
+
+;; A vector holding elements: a call's bundle. The slow path passes the
+;; elements through the outgoing area, and hop_alloc_vector_of takes them
+;; from there as GC roots.
+(define (emit-alloc-vector-of port dst elements proc)
+  (let ((count (length elements)))
+    (emit-inline-alloc port dst
+                       (+ vector-object-type (ash count header-aux-shift))
+                       vector-tag
+                       elements
+                       (lambda ()
+                         (for-each (lambda (element index)
+                                     (emit-load-operand port "x9" element proc)
+                                     (emit-asm-line port (string-append
+                                                          "    str x9, [sp, #"
+                                                          (number->string (* 8 index)) "]")))
+                                   elements
+                                   (iota count))
+                         (emit-asm-line port (string-append "    mov x0, #" (number->string count)))
+                         (emit-asm-line port "    mov x1, sp")
+                         (emit-asm-line port "    bl _hop_alloc_vector_of"))
+                       #f
+                       proc)))
 
 ;; The fixnum test in front of a fused safe comparison. A literal operand that
 ;; is not a fixnum always fails, so it branches straight to the helper.
@@ -2328,6 +2394,7 @@
     (('safe-binop op dst lhs rhs) (emit-safe-binop port op dst lhs rhs proc))
     (('alloc-box dst x) (runtime-call "_hop_alloc_box" dst x))
     (('alloc-pair dst a d) (emit-inline-alloc-pair port dst a d proc))
+    (('alloc-vector-of dst . elements) (emit-alloc-vector-of port dst elements proc))
     (('alloc-vector dst size fill) (runtime-call "_hop_alloc_vector" dst size fill))
     (('vector-length dst v) (runtime-call "_hop_vector_length" dst v))
     (('vector-ref dst v index) (runtime-call "_hop_vector_ref" dst v index))
@@ -2394,7 +2461,7 @@
     (match instr
       (((or 'allocate-frame 'save-callee-saved 'init-frame-slots 'gc-push-frame) _)
        #t)
-      (('move _ ('arg-register _)) #t)
+      (('move _ ((or 'arg-register 'bundle-element) _)) #t)
       (_ #f)))
   (let* ((instrs (machine-block-instructions block))
          (prologue
