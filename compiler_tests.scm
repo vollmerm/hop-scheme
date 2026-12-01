@@ -1162,6 +1162,16 @@
                            (outer (+ i 1) (+ (car r) (car (cdr r)))))))))
      (outer 0 0)))
 
+;; Non-tail calls passing 10 arguments, the last two on the stack. The frame's
+;; outgoing area must sit below the saved registers, not over them.
+(define test150
+  '(letrec ((g (lambda (a b c d e f h i j k)
+                 (if (= a 0) (+ j k) (g (- a 1) b c d e f h i j k))))
+            (f (lambda (x y z)
+                 (let ((r (g 1 x y z x y z x (* y 100) (* z 1000))))
+                   (+ r (+ x (+ y z)))))))
+     (+ (f 1 2 3) (f 2 1 5))))
+
 (define sample-tests
   (list (cons "Test 1: Simple arithmetic" test1)
         (cons "Test 2: Lambda application" test2)
@@ -1310,7 +1320,8 @@
         (cons "Test 146: identity of the materialized record" test146)
         (cons "Test 147: record sharing its tail across iterations" test147)
         (cons "Test 148: record passed through unchanged on some branches" test148)
-        (cons "Test 149: record carried by an inner loop" test149)))
+        (cons "Test 149: record carried by an inner loop" test149)
+        (cons "Test 150: calls with stack arguments" test150)))
 
 (define named-tests
   ;; These are runnable end-to-end regression cases. test6 and test7 stay as
@@ -1460,7 +1471,8 @@
          (cons 'test146 test146)
          (cons 'test147 test147)
          (cons 'test148 test148)
-         (cons 'test149 test149)))
+         (cons 'test149 test149)
+         (cons 'test150 test150)))
 
 (define (lookup-named-test name)
   (let ((binding (assoc name named-tests)))

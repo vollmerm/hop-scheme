@@ -15,6 +15,7 @@
           machine-procedure-root-homes
           machine-procedure-frame-slots
           machine-procedure-used-registers
+          machine-procedure-outgoing-words
           cfg->allocated-machine-procedure
           emit-aarch64-program
           emit-unit-aarch64-program
@@ -47,7 +48,8 @@
   (successors machine-block-successors))
 
 (define-record-type <machine-procedure>
-  (make-machine-procedure name params param-locations blocks homes root-homes frame-slots used-registers)
+  (make-machine-procedure name params param-locations blocks homes root-homes
+                          frame-slots used-registers outgoing-words)
   machine-procedure?
   (name machine-procedure-name)
   (params machine-procedure-params)
@@ -56,7 +58,22 @@
   (homes machine-procedure-homes)
   (root-homes machine-procedure-root-homes)
   (frame-slots machine-procedure-frame-slots)
-  (used-registers machine-procedure-used-registers))
+  (used-registers machine-procedure-used-registers)
+  ;; words at the bottom of the frame for outgoing stack arguments and spilled
+  ;; closure captures; set by finalization
+  (outgoing-words machine-procedure-outgoing-words))
+
+;; proc with its blocks replaced.
+(define (machine-procedure-with-blocks proc blocks)
+  (make-machine-procedure (machine-procedure-name proc)
+                          (machine-procedure-params proc)
+                          (machine-procedure-param-locations proc)
+                          blocks
+                          (machine-procedure-homes proc)
+                          (machine-procedure-root-homes proc)
+                          (machine-procedure-frame-slots proc)
+                          (machine-procedure-used-registers proc)
+                          (machine-procedure-outgoing-words proc)))
 
 ;;; ── AArch64 constants ──────────────────────────────────────────────────────
 
@@ -219,7 +236,8 @@
                                   '()
                                   '()
                                   0
-                                  '())
+                                  '()
+                                  0)
           (let* ((initial-instrs
                   (if first?
                       (map (match-lambda
@@ -1028,7 +1046,8 @@
                homes
                root-homes
                frame-slots
-               used-registers))))))))
+               used-registers
+               0))))))))
 
 (define (max-outgoing-stack-args blocks)
   (let block-loop ((remaining blocks) (best 0))
@@ -1042,12 +1061,17 @@
                           (max block-best
                                (call-stack-arg-count (car instrs)))))))))
 
-(define (stack-size-for proc)
+;; Bytes in a frame: the GC header, the root slots, the saved registers and the
+;; outgoing area.
+(define (frame-size frame-slots saved-registers outgoing-words)
   (stack-align
    (+ gc-frame-header-bytes
-      (* 8 (+ (machine-procedure-frame-slots proc)
-              (length (machine-procedure-used-registers proc))
-              (max-outgoing-stack-args (machine-procedure-blocks proc)))))))
+      (* 8 (+ frame-slots (length saved-registers) outgoing-words)))))
+
+(define (stack-size-for proc)
+  (frame-size (machine-procedure-frame-slots proc)
+              (machine-procedure-used-registers proc)
+              (machine-procedure-outgoing-words proc)))
 
 (define (lower-arg-moves operands)
   (let loop ((rest operands) (index 0) (result '()))
@@ -1167,8 +1191,13 @@
     (_ (list instr))))
 
 (define (finalize-machine-procedure proc)
+  ;; The outgoing area is sized here, from the calls, since finalization
+  ;; turns them into moves.
   (let* ((saved-registers (machine-procedure-used-registers proc))
-         (stack-size (stack-size-for proc))
+         (outgoing-words (max-outgoing-stack-args (machine-procedure-blocks proc)))
+         (stack-size (frame-size (machine-procedure-frame-slots proc)
+                                 saved-registers
+                                 outgoing-words))
          (final-blocks
           (let loop ((remaining (machine-procedure-blocks proc))
                      (first? #t)
@@ -1207,7 +1236,8 @@
      (machine-procedure-homes proc)
      (machine-procedure-root-homes proc)
      (machine-procedure-frame-slots proc)
-     saved-registers)))
+     saved-registers
+     outgoing-words)))
 
 ;;; ── Peephole: compare-and-branch fusion ───────────────────────────────────
 ;;
@@ -1262,21 +1292,15 @@
 
 (define (fuse-compare-branches proc)
   (let ((uses (count-variable-uses (machine-procedure-blocks proc))))
-    (make-machine-procedure
-     (machine-procedure-name proc)
-     (machine-procedure-params proc)
-     (machine-procedure-param-locations proc)
+    (machine-procedure-with-blocks
+     proc
      (map (lambda (block)
             (make-machine-block
              (machine-block-label block)
              (fuse-block-compare-branches (machine-block-instructions block)
                                           uses)
              (machine-block-successors block)))
-          (machine-procedure-blocks proc))
-     (machine-procedure-homes proc)
-     (machine-procedure-root-homes proc)
-     (machine-procedure-frame-slots proc)
-     (machine-procedure-used-registers proc))))
+          (machine-procedure-blocks proc)))))
 
 ;;; ── Peephole: redundant moves after allocation ─────────────────────────────
 
@@ -1480,10 +1504,8 @@
                       (list (make-machine-block label suffix '()))))))))
 
 (define (peephole-machine-procedure proc)
-  (make-machine-procedure
-   (machine-procedure-name proc)
-   (machine-procedure-params proc)
-   (machine-procedure-param-locations proc)
+  (machine-procedure-with-blocks
+   proc
    (map (lambda (block)
           (make-machine-block
            (machine-block-label block)
@@ -1491,11 +1513,7 @@
            (machine-block-successors block)))
         (remove-jump-only-blocks
          (merge-return-epilogues (machine-procedure-name proc)
-                                 (machine-procedure-blocks proc))))
-   (machine-procedure-homes proc)
-   (machine-procedure-root-homes proc)
-   (machine-procedure-frame-slots proc)
-   (machine-procedure-used-registers proc)))
+                                 (machine-procedure-blocks proc))))))
 
 (define (cfg->allocated-machine-procedure name params cfg)
   (peephole-machine-procedure
@@ -1554,6 +1572,9 @@
   (display "    Used callee-saved: ")
   (write (machine-procedure-used-registers proc))
   (newline)
+  (display "    Outgoing words: ")
+  (write (machine-procedure-outgoing-words proc))
+  (newline)
   (for-each
    (lambda (block)
      (display "    Block")
@@ -1580,7 +1601,7 @@
   (* 8 (length (machine-procedure-used-registers proc))))
 
 (define (procedure-outgoing-bytes proc)
-  (* 8 (max-outgoing-stack-args (machine-procedure-blocks proc))))
+  (* 8 (machine-procedure-outgoing-words proc)))
 
 (define (procedure-outgoing-base proc)
   0)

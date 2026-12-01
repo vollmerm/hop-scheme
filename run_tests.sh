@@ -334,6 +334,7 @@ runtime_cases=(
   "test147|12"
   "test148|23"
   "test149|18"
+  "test150|8314"
 )
 
 hop_script "$ROOT/ssa_tests.scm"
