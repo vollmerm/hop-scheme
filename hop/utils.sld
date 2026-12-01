@@ -1,6 +1,7 @@
 (define-library (hop utils)
   (export body->expr
           append-map
+          for-each-index
           filter
           ash
           mangle-identifier
@@ -34,6 +35,12 @@
      (car body-exprs))
     (else
      `(begin ,@body-exprs))))
+
+;; Calls (proc i (vector-ref vec i)) for each index i of vec, in order.
+(define (for-each-index proc vec)
+  (do ((i 0 (+ i 1)))
+      ((= i (vector-length vec)))
+    (proc i (vector-ref vec i))))
 
 (define (append-map proc lst)
   (let loop ((rest lst) (result '()))

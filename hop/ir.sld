@@ -37,6 +37,7 @@
           map-instr-uses
           instr-uses
           instr-def
+          instr-rhs
           terminator?)
   (cond-expand
    (chicken
@@ -223,6 +224,12 @@
 ;; The variables a TAC instruction reads, in order.
 (define (instr-uses instr)
   (instruction-uses tac-instruction instr))
+
+;; The right-hand side of an assign, or #f.
+(define (instr-rhs instr)
+  (match instr
+    (('assign _ rhs) rhs)
+    (_ #f)))
 
 ;; The variable a TAC instruction writes, or #f.
 (define (instr-def instr)

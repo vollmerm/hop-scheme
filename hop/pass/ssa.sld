@@ -51,6 +51,7 @@
           ssa-block-preds
           phi-dst
           phi-args
+          for-each-phi-arg
           display-ssa)
   (import (scheme base)
           (hop compat)
@@ -71,6 +72,15 @@
   (dst phi-dst set-phi-dst!)
   (var phi-var)
   (args phi-args))
+
+;; Calls (proc slot arg pred) for each argument of phi, where pred is the
+;; index of the predecessor block that argument flows in from.
+(define (for-each-phi-arg proc block phi)
+  (let ((args (phi-args phi))
+        (preds (ssa-block-preds block)))
+    (for-each (lambda (slot pred) (proc slot (vector-ref args slot) pred))
+              (iota (length preds))
+              preds)))
 
 (define-record-type <ssa-block>
   (make-ssa-block label phis instrs succs preds)
