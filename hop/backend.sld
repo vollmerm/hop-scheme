@@ -26,12 +26,14 @@
           (scheme write)
           (scheme process-context)
           (hop compat)
+          (hop match)
+          (only (srfi 1) iota)
           (only (srfi 69) make-hash-table hash-table-set! hash-table-ref
                 hash-table-ref/default hash-table-exists?
                 hash-table-delete! hash-table-size)
           (only (hop ir)
                 define-instruction-set map-operands instruction-uses
-                instruction-defs)
+                instruction-defs terminator-instruction?)
           (hop utils)
           (hop pass tac)
           (hop pass cfg))
@@ -81,122 +83,82 @@
 (define (stack-align n)
   (* 16 (quotient (+ n 15) 16)))
 
+;; The words of the outgoing-argument area at the bottom of the frame that
+;; instr writes: the arguments a call passes beyond the argument registers, and
+;; the captures emit-alloc-closure(-variadic) spills there.
 (define (call-stack-arg-count instr)
-  (case (car instr)
-    ((call)
-     (max 0 (- (length (cdddr instr)) (length aarch64-arg-registers))))
-    ((call-known)
-     (max 0 (- (length (cdddr instr)) (length aarch64-arg-registers))))
-    ((tail-call)
-     (max 0 (- (length (cddr instr)) (length aarch64-arg-registers))))
-    ((tail-call-known)
-     (max 0 (- (length (cddr instr)) (length aarch64-arg-registers))))
+  (define (beyond-registers args)
+    (max 0 (- (length args) (length aarch64-arg-registers))))
+  (match instr
+    (((or 'call 'call-known) _ _ . args) (beyond-registers args))
+    (((or 'tail-call 'tail-call-known) _ . args) (beyond-registers args))
     ;; call-apply/tail-call-apply always carry exactly 3 fixed operands
     ;; (closure, leading-list, list-arg), well under the register budget --
     ;; no stack args needed regardless of how many leading args or how long
     ;; the spread list is, since both were already consed into ordinary
     ;; list values before the call (see (hop pass tac)). call-callcc and
     ;; tail-call-callcc likewise carry exactly 1 operand (the procedure).
-    ((alloc-closure)
-     ;; emit-alloc-closure writes captures to the same [sp, #...] outgoing
-     ;; area as call argument spilling whenever it takes the general (>3
-     ;; captures) path; account for that here so the frame is sized to
-     ;; actually cover those writes instead of aliasing the GC frame header
-     ;; just above the outgoing-args area. (alloc-closure dst proc-name
-     ;; arity captures...) -- captures start after the arity field.
-     (let ((count (length (cddddr instr))))
+    ;;
+    ;; emit-alloc-closure takes its general path, which writes the captures
+    ;; to the outgoing area, once there are more than 3 of them.
+    (('alloc-closure _ _ _ . captures)
+     (let ((count (length captures)))
        (if (> count 3) count 0)))
-    ((alloc-closure-variadic)
-     ;; Always uses the general captures-to-stack path (see
-     ;; emit-alloc-closure-variadic), regardless of capture count.
-     (length (cddddr instr)))
-    (else 0)))
+    ;; emit-alloc-closure-variadic always takes the general path.
+    (('alloc-closure-variadic _ _ _ . captures) (length captures))
+    (_ 0)))
 
 ;;; ── Step 1: Instruction Selection ─────────────────────────────────────────
 
+;; The machine instruction computing rhs into dst.
+(define (select-assignment dst rhs)
+  (match rhs
+    ((or (? symbol?) (? literal-expr?)) `(move ,dst ,rhs))
+    (('primop 'car x) `(load-car ,dst ,x))
+    (('primop 'cdr x) `(load-cdr ,dst ,x))
+    (('primop 'unsafe-car x) `(unsafe-load-car ,dst ,x))
+    (('primop 'unsafe-cdr x) `(unsafe-load-cdr ,dst ,x))
+    (('primop 'pair? x) `(is-pair ,dst ,x))
+    (('primop 'null? x) `(is-null ,dst ,x))
+    (('primop 'symbol? x) `(is-symbol ,dst ,x))
+    (('primop 'vector? x) `(is-vector ,dst ,x))
+    (('primop 'make-vector size fill) `(alloc-vector ,dst ,size ,fill))
+    (('primop 'vector-length v) `(vector-length ,dst ,v))
+    (('primop 'vector-ref v index) `(vector-ref ,dst ,v ,index))
+    (('primop 'vector-set! v index x) `(vector-set! ,dst ,v ,index ,x))
+    (('primop 'cons a d) `(alloc-pair ,dst ,a ,d))
+    (('primop (and op (or 'safe-+ 'safe-- 'safe-* 'safe-= 'safe-< 'safe->)) a b)
+     `(safe-binop ,op ,dst ,a ,b))
+    (('primop op a b) `(binop ,op ,dst ,a ,b))
+    (('box x) `(alloc-box ,dst ,x))
+    (('unbox box) `(load-box ,dst ,box))
+    (('global name) `(load-global ,dst ,name))
+    (('closure-env-ref env slot) `(load-closure-env ,dst ,env ,slot))
+    (('make-closure . fields) `(alloc-closure ,dst ,@fields))
+    (('make-variadic-closure . fields) `(alloc-closure-variadic ,dst ,@fields))
+    (('closure-call . operands) `(call ,dst ,@operands))
+    (('direct-call . operands) `(call-known ,dst ,@operands))
+    (('apply-call . operands) `(call-apply ,dst ,@operands))
+    (('callcc-call . operands) `(call-callcc ,dst ,@operands))
+    (((or 'cons 'car 'cdr 'pair? 'null?) . _)
+     (error "should have been canonicalized before instruction selection" rhs))
+    (_ (error "Unknown assignment rhs during instruction selection" rhs))))
+
+;; The machine instructions for one TAC instruction.
 (define (select-machine-instruction instr)
-  (define (select-assignment-rhs dst rhs)
-    (cond
-     ((or (symbol? rhs) (literal-expr? rhs))
-      (list `(move ,dst ,rhs)))
-     ((and (pair? rhs) (eq? (car rhs) 'primop))
-      (case (cadr rhs)
-        ((car)  (list `(load-car  ,dst ,(caddr rhs))))
-        ((cdr)  (list `(load-cdr  ,dst ,(caddr rhs))))
-        ((unsafe-car) (list `(unsafe-load-car ,dst ,(caddr rhs))))
-        ((unsafe-cdr) (list `(unsafe-load-cdr ,dst ,(caddr rhs))))
-        ((pair?) (list `(is-pair   ,dst ,(caddr rhs))))
-        ((null?) (list `(is-null   ,dst ,(caddr rhs))))
-        ((symbol?) (list `(is-symbol ,dst ,(caddr rhs))))
-        ((make-vector) (list `(alloc-vector ,dst ,(caddr rhs) ,(cadddr rhs))))
-        ((vector-length) (list `(vector-length ,dst ,(caddr rhs))))
-        ((vector-ref) (list `(vector-ref ,dst ,(caddr rhs) ,(cadddr rhs))))
-        ((vector-set!) (list `(vector-set! ,dst ,(caddr rhs) ,(cadddr rhs) ,(cadddr (cdr rhs)))))
-        ((vector?) (list `(is-vector ,dst ,(caddr rhs))))
-        ((cons) (list `(alloc-pair ,dst ,(caddr rhs) ,(cadddr rhs))))
-        ((safe-+ safe-- safe-* safe-= safe-< safe->)
-         (list `(safe-binop ,(cadr rhs) ,dst ,(caddr rhs) ,(cadddr rhs))))
-        (else   (list `(binop ,(cadr rhs) ,dst ,@(cddr rhs))))))
-     ((and (pair? rhs) (eq? (car rhs) 'cons))
-      (error "cons in instruction selection: should have been canonicalized" rhs))
-     ((and (pair? rhs) (eq? (car rhs) 'box))
-      (list `(alloc-box ,dst ,(cadr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'unbox))
-      (list `(load-box ,dst ,(cadr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'car))
-      (error "car in instruction selection: should have been canonicalized" rhs))
-     ((and (pair? rhs) (eq? (car rhs) 'cdr))
-      (error "cdr in instruction selection: should have been canonicalized" rhs))
-     ((and (pair? rhs) (eq? (car rhs) 'pair?))
-      (error "pair? in instruction selection: should have been canonicalized" rhs))
-     ((and (pair? rhs) (eq? (car rhs) 'null?))
-      (error "null? in instruction selection: should have been canonicalized" rhs))
-     ((and (pair? rhs) (eq? (car rhs) 'global))
-      (list `(load-global ,dst ,(cadr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'closure-env-ref))
-      (list `(load-closure-env ,dst ,(cadr rhs) ,(caddr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'make-closure))
-      (list `(alloc-closure ,dst ,@(cdr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'make-variadic-closure))
-      (list `(alloc-closure-variadic ,dst ,@(cdr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'closure-call))
-      (list `(call ,dst ,@(cdr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'direct-call))
-      (list `(call-known ,dst ,@(cdr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'apply-call))
-      (list `(call-apply ,dst ,@(cdr rhs))))
-     ((and (pair? rhs) (eq? (car rhs) 'callcc-call))
-      (list `(call-callcc ,dst ,@(cdr rhs))))
-     (else
-      (error "Unknown assignment rhs during instruction selection" rhs))))
-  (cond
-   ((not (pair? instr))
-    (error "Invalid TAC instruction for instruction selection" instr))
-   ((eq? (car instr) 'label) '())
-   ((eq? (car instr) 'assign)
-    (let ((dst (cadr instr))
-          (rhs (caddr instr)))
-      (select-assignment-rhs dst rhs)))
-   ((eq? (car instr) 'if)
-    (list `(branch-if ,(cadr instr) ,(caddr instr) ,(cadddr instr))))
-   ((eq? (car instr) 'goto)
-    (list `(jump ,(cadr instr))))
-   ((eq? (car instr) 'return)
-    (list `(ret ,(cadr instr))))
-   ((eq? (car instr) 'tail-call)
-    (list `(tail-call ,@(cdr instr))))
-   ((eq? (car instr) 'direct-tail-call)
-    (list `(tail-call-known ,@(cdr instr))))
-   ((eq? (car instr) 'tail-apply-call)
-    (list `(tail-call-apply ,@(cdr instr))))
-   ((eq? (car instr) 'tail-callcc-call)
-    (list `(tail-call-callcc ,@(cdr instr))))
-   ((eq? (car instr) 'set-box!)
-    (list `(store-box ,(cadr instr) ,(caddr instr))))
-   ((eq? (car instr) 'set-global!)
-    (list `(store-global ,(cadr instr) ,(caddr instr))))
-   (else
-    (error "Unknown TAC instruction in instruction selection" instr))))
+  (match instr
+    (('label _) '())
+    (('assign dst rhs) (list (select-assignment dst rhs)))
+    (('if test then-label else-label) (list `(branch-if ,test ,then-label ,else-label)))
+    (('goto target) (list `(jump ,target)))
+    (('return value) (list `(ret ,value)))
+    (('tail-call . operands) (list `(tail-call ,@operands)))
+    (('direct-tail-call . operands) (list `(tail-call-known ,@operands)))
+    (('tail-apply-call . operands) (list `(tail-call-apply ,@operands)))
+    (('tail-callcc-call . operands) (list `(tail-call-callcc ,@operands)))
+    (('set-box! box value) (list `(store-box ,box ,value)))
+    (('set-global! name value) (list `(store-global ,name ,value)))
+    (_ (error "Unknown TAC instruction in instruction selection" instr))))
 
 (define (select-machine-block block initial-instrs)
   (make-machine-block
@@ -212,7 +174,9 @@
             blocks)))
 
 (define (param-move? instr)
-  (eq? (car instr) 'move-in))
+  (match instr
+    (('move-in . _) #t)
+    (_ #f)))
 
 ;; The entry block starts with a move-in for each incoming param. When a loop
 ;; jumps back to the entry block (a self tail call or a letrec cluster), those
@@ -258,8 +222,8 @@
                                   '())
           (let* ((initial-instrs
                   (if first?
-                      (map (lambda (binding)
-                             `(move-in ,(car binding) ,(cadr binding)))
+                      (map (match-lambda
+                             ((param location) `(move-in ,param ,location)))
                            param-locations)
                       '()))
                  (selected-block
@@ -320,12 +284,9 @@
   (instruction-defs machine-instruction instr))
 
 (define (machine-instr-bias-source instr)
-  (case (car instr)
-    ((move)
-     (if (symbol? (caddr instr))
-         (caddr instr)
-         #f))
-    (else #f)))
+  (match instr
+    (('move _ (? symbol? src)) src)
+    (_ #f)))
 
 ;;; Liveness and allocation work on small integers. build-numbering gives every
 ;;; variable an index, and a set of variables is an exact integer with bit i
@@ -571,11 +532,10 @@
 
 ;; (dst . src) when instr copies one variable to another.
 (define (copy-pair instr)
-  (and (eq? (car instr) 'move)
-       (symbol? (cadr instr))
-       (symbol? (caddr instr))
-       (not (eq? (cadr instr) (caddr instr)))
-       (cons (cadr instr) (caddr instr))))
+  (match instr
+    (('move (? symbol? dst) (? symbol? src))
+     (and (not (eq? dst src)) (cons dst src)))
+    (_ #f)))
 
 ;; adj[v] is the set of variables that cannot share a name with v: whatever is
 ;; live just after an instruction that defines v. A copy's source is exempt
@@ -641,11 +601,7 @@
    (machine-block-label block)
    (append-map
     (lambda (instr)
-      (let ((renamed (rewrite-machine-instruction instr renames)))
-        (if (and (eq? (car renamed) 'move)
-                 (equal? (cadr renamed) (caddr renamed)))
-            '()
-            (list renamed))))
+      (without-self-move (rewrite-machine-instruction instr renames)))
     (machine-block-instructions block))
    (machine-block-successors block)))
 
@@ -756,14 +712,16 @@
 (define (lookup-bias biases var)
   (hash-table-ref/default biases var #f))
 
+;; The register a home names, or #f.
+(define (home-register home)
+  (match home
+    (('register reg) reg)
+    (_ #f)))
+
 (define (preferred-register-for var home-table biases)
   (let ((preferred-var (lookup-bias biases var)))
-    (if preferred-var
-        (let ((preferred-home (lookup-home home-table preferred-var)))
-          (if (and (pair? preferred-home) (eq? (car preferred-home) 'register))
-              (cadr preferred-home)
-              #f))
-        #f)))
+    (and preferred-var
+         (home-register (lookup-home home-table preferred-var)))))
 
 ;; True when two ascending range lists share a point.
 (define (ranges-intersect? a b)
@@ -856,7 +814,7 @@
         (values result slot)
         (let ((var (caar rest))
               (home (cdar rest)))
-          (if (and (pair? home) (eq? (car home) 'register))
+          (if (home-register home)
               (loop (cdr rest)
                     (+ slot 1)
                     (cons (cons var `(stack-slot ,slot)) result))
@@ -887,13 +845,17 @@
   ;; the current frame is already popped from the GC frame chain (and its
   ;; values have nothing left to be reloaded into) by the time the actual
   ;; jump executes, so there is nothing in this frame left to sync.
-  (memq (car instr)
-        '(alloc-box alloc-pair alloc-vector alloc-closure alloc-closure-variadic
-          call call-known call-apply call-callcc)))
+  (match instr
+    (((or 'alloc-box 'alloc-pair 'alloc-vector 'alloc-closure
+          'alloc-closure-variadic 'call 'call-known 'call-apply 'call-callcc)
+      . _)
+     #t)
+    (_ #f)))
 
 (define (register-operand? operand)
-  (and (pair? operand)
-       (memq (car operand) '(register arg-register))))
+  (match operand
+    (((or 'register 'arg-register) _) #t)
+    (_ #f)))
 
 (define (live-root-syncs live-before homes root-homes)
   (append-map
@@ -905,10 +867,10 @@
             '())))
    live-before))
 
-(define (live-root-reloads live-after def-var homes root-homes)
+(define (live-root-reloads live-after defs homes root-homes)
   (append-map
    (lambda (var)
-     (if (eq? var def-var)
+     (if (memq var defs)
          '()
          (let ((root-home (lookup-root-home root-homes var))
                (home (lookup-home homes var)))
@@ -917,12 +879,11 @@
                '()))))
    live-after))
 
-(define (instruction->list instr)
-  (if (and (pair? instr)
-           (eq? (car instr) 'move)
-           (equal? (cadr instr) (caddr instr)))
-      '()
-      (list instr)))
+;; (list instr), or () when instr is a move of a location to itself.
+(define (without-self-move instr)
+  (match instr
+    (('move dst src) (if (equal? dst src) '() (list instr)))
+    (_ (list instr))))
 
 (define (rewrite-machine-instruction-with-safepoint-sync
           instr
@@ -931,15 +892,14 @@
           numbering
           homes
           root-homes)
-  (append
-   (if (safepoint-machine-instruction? instr)
-       (live-root-syncs (bitset-vars numbering live-before) homes root-homes)
-       '())
-    (instruction->list (rewrite-machine-instruction instr homes))
+  (let ((rewritten (without-self-move (rewrite-machine-instruction instr homes))))
     (if (safepoint-machine-instruction? instr)
-        (live-root-reloads (bitset-vars numbering live-after)
-                           (cadr instr) homes root-homes)
-        '())))
+        (append
+         (live-root-syncs (bitset-vars numbering live-before) homes root-homes)
+         rewritten
+         (live-root-reloads (bitset-vars numbering live-after)
+                            (machine-instr-defs instr) homes root-homes))
+        rewritten)))
 
 (define (rewrite-machine-block-instructions
          instrs live-befores numbering homes root-homes)
@@ -1055,10 +1015,10 @@
                      (let loop ((rest homes) (result '()))
                        (if (null? rest)
                            result
-                           (let ((home (cdar rest)))
+                           (let ((register (home-register (cdar rest))))
                              (loop (cdr rest)
-                                   (if (and (pair? home) (eq? (car home) 'register))
-                                       (cons (cadr home) result)
+                                   (if register
+                                       (cons register result)
                                        result))))))))
               (make-machine-procedure
                (machine-procedure-name proc)
@@ -1100,42 +1060,80 @@
 
 ;;; ── Step 3: ABI Finalization ───────────────────────────────────────────────
 
+;;; The instructions finalization leaves for the peephole passes and the
+;;; emitter. Calls and returns are spelled out: arguments go into place with
+;;; move-out, and setting up and tearing down the frame are instructions of
+;;; their own. Every operand is now a home ((register r), (arg-register r),
+;;; (stack-slot i) or (stack-arg i)) or a literal.
+(define-instruction-set final-instruction
+  (instruction allocate-frame datum)          ; frame size in bytes
+  (instruction save-callee-saved datum)       ; the registers
+  (instruction init-frame-slots datum)        ; how many root slots to clear
+  (instruction gc-push-frame datum)           ; the procedure's name
+  (instruction gc-pop-frame)
+  (instruction restore-callee-saved datum)    ; the registers
+  (instruction deallocate-frame datum)        ; frame size in bytes
+  (instruction move def use)
+  (instruction move-out def use)              ; to an argument location
+  (instruction binop datum def use use)
+  (instruction safe-binop datum def use use)
+  (instruction alloc-box def use)
+  (instruction load-box def use)
+  (instruction load-car def use)
+  (instruction load-cdr def use)
+  (instruction unsafe-load-car def use)
+  (instruction unsafe-load-cdr def use)
+  (instruction is-pair def use)
+  (instruction is-null def use)
+  (instruction is-symbol def use)
+  (instruction is-vector def use)
+  (instruction vector-length def use)
+  (instruction load-closure-env def use datum)
+  (instruction load-global def datum)
+  (instruction alloc-pair def use use)
+  (instruction alloc-vector def use use)
+  (instruction vector-ref def use use)
+  (instruction vector-set! def use use use)
+  (instruction store-box use use)
+  (instruction store-global datum use)
+  (instruction alloc-closure def datum datum . use)
+  (instruction alloc-closure-variadic def datum datum . use)
+  (instruction call-indirect datum)           ; argument count
+  (instruction call-label datum)              ; procedure label
+  (terminator tail-call-indirect datum)
+  (terminator tail-call-label datum)
+  (terminator branch-if use label label)
+  (terminator cmp-branch datum use use label label)
+  (terminator jump label)
+  (terminator ret))
+
 (define (finalize-machine-instruction instr stack-size saved-registers)
-  (case (car instr)
-    ((move-in)
-     (list `(move ,(cadr instr) ,(caddr instr))))
-    ((call)
-     (let ((dst (cadr instr))
-           (closure (caddr instr))
-           (args (cdddr instr)))
-       (append (lower-arg-moves args)
-               (list `(move-out ,(arg-location (length args)) ,closure)
-                     `(call-indirect ,(length args))
-                     `(move ,dst (arg-register ,aarch64-return-register))))))
-    ((call-known)
-     (let ((dst (cadr instr))
-           (proc-name (caddr instr))
-           (args (cdddr instr)))
-       (append (lower-arg-moves args)
-               (list `(call-label ,proc-name)
-                     `(move ,dst (arg-register ,aarch64-return-register))))))
-    ((tail-call)
-     (let ((closure (cadr instr))
-           (args (cddr instr)))
-       (append (lower-arg-moves args)
-               (list `(move-out ,(arg-location (length args)) ,closure)
-                     '(gc-pop-frame)
-                     `(restore-callee-saved ,saved-registers)
-                     `(deallocate-frame ,stack-size)
-                     `(tail-call-indirect ,(length args))))))
-    ((tail-call-known)
-     (let ((proc-name (cadr instr))
-           (args (cddr instr)))
-       (append (lower-arg-moves args)
-               (list '(gc-pop-frame)
-                     `(restore-callee-saved ,saved-registers)
-                     `(deallocate-frame ,stack-size)
-                     `(tail-call-label ,proc-name)))))
+  ;; Pops the frame, then runs final: a return, or a jump to a callee whose
+  ;; arguments are in place.
+  (define (leave-frame final)
+    (list '(gc-pop-frame)
+          `(restore-callee-saved ,saved-registers)
+          `(deallocate-frame ,stack-size)
+          final))
+  (define (result dst)
+    `(move ,dst (arg-register ,aarch64-return-register)))
+  (match instr
+    (('move-in dst location) (list `(move ,dst ,location)))
+    (('call dst closure . args)
+     (append (lower-arg-moves args)
+             (list `(move-out ,(arg-location (length args)) ,closure)
+                   `(call-indirect ,(length args))
+                   (result dst))))
+    (('call-known dst proc-name . args)
+     (append (lower-arg-moves args)
+             (list `(call-label ,proc-name) (result dst))))
+    (('tail-call closure . args)
+     (append (lower-arg-moves args)
+             (list `(move-out ,(arg-location (length args)) ,closure))
+             (leave-frame `(tail-call-indirect ,(length args)))))
+    (('tail-call-known proc-name . args)
+     (append (lower-arg-moves args)
+             (leave-frame `(tail-call-label ,proc-name))))
     ;; apply's argument count is a runtime-unknown quantity even when its
     ;; target is statically known (see (hop pass cfa)), so it can never use
     ;; the call-known fast path; it always goes through a single fixed
@@ -1145,46 +1143,28 @@
     ;; so no per-arity family of apply helpers, and no variable-arity
     ;; marshaling, is needed here: this lowers exactly like an ordinary
     ;; 3-argument call to a fixed runtime label.
-    ((call-apply)
-     (let ((dst (cadr instr))
-           (args (cddr instr)))
-       (append (lower-arg-moves args)
-               (list '(call-label hop_apply)
-                     `(move ,dst (arg-register ,aarch64-return-register))))))
-    ((tail-call-apply)
-     (let ((args (cdr instr)))
-       (append (lower-arg-moves args)
-               (list '(gc-pop-frame)
-                     `(restore-callee-saved ,saved-registers)
-                     `(deallocate-frame ,stack-size)
-                     '(tail-call-label hop_apply)))))
+    (('call-apply dst . args)
+     (append (lower-arg-moves args)
+             (list '(call-label hop_apply) (result dst))))
+    (('tail-call-apply . args)
+     (append (lower-arg-moves args)
+             (leave-frame '(tail-call-label hop_apply))))
     ;; call/cc is an ordinary 1-argument call to the fixed runtime entry
     ;; point hop_callcc (see runtime.c's "Continuations"). Being a
     ;; safepoint, every live value is already synced to its root slot
     ;; before the call and reloaded after it -- which is exactly what
     ;; makes a later re-entry through the captured continuation (which
     ;; "returns" from this same call again) read correct values.
-    ((call-callcc)
-     (let ((dst (cadr instr))
-           (args (cddr instr)))
-       (append (lower-arg-moves args)
-               (list '(call-label hop_callcc)
-                     `(move ,dst (arg-register ,aarch64-return-register))))))
-    ((tail-call-callcc)
-     (let ((args (cdr instr)))
-       (append (lower-arg-moves args)
-               (list '(gc-pop-frame)
-                     `(restore-callee-saved ,saved-registers)
-                     `(deallocate-frame ,stack-size)
-                     '(tail-call-label hop_callcc)))))
-    ((ret)
-     (list `(move-out (arg-register ,aarch64-return-register) ,(cadr instr))
-           '(gc-pop-frame)
-           `(restore-callee-saved ,saved-registers)
-           `(deallocate-frame ,stack-size)
-           '(ret)))
-    (else
-     (list instr))))
+    (('call-callcc dst . args)
+     (append (lower-arg-moves args)
+             (list '(call-label hop_callcc) (result dst))))
+    (('tail-call-callcc . args)
+     (append (lower-arg-moves args)
+             (leave-frame '(tail-call-label hop_callcc))))
+    (('ret value)
+     (cons `(move-out (arg-register ,aarch64-return-register) ,value)
+           (leave-frame '(ret))))
+    (_ (list instr))))
 
 (define (finalize-machine-procedure proc)
   (let* ((saved-registers (machine-procedure-used-registers proc))
@@ -1251,38 +1231,34 @@
      blocks)
     counts))
 
+;; (op dst lhs rhs) for an instruction computing a boolean, else #f.
 (define (fusable-comparison instr)
-  ;; (op dst lhs rhs) for an instruction computing a boolean, else #f.
-  (case (car instr)
-    ((binop)
-     (and (memq (cadr instr) '(= < > eq?))
-          (list (cadr instr) (caddr instr) (cadddr instr)
-                (car (cddddr instr)))))
-    ((safe-binop)
-     (and (memq (cadr instr) '(safe-= safe-< safe->))
-          (list (cadr instr) (caddr instr) (cadddr instr)
-                (car (cddddr instr)))))
-    ((is-null)
-     (list 'eq? (cadr instr) (caddr instr) '()))
-    (else #f)))
+  (match instr
+    (('binop (and op (or '= '< '> 'eq?)) dst lhs rhs) (list op dst lhs rhs))
+    (('safe-binop (and op (or 'safe-= 'safe-< 'safe->)) dst lhs rhs)
+     (list op dst lhs rhs))
+    (('is-null dst x) (list 'eq? dst x '()))
+    (_ #f)))
 
 (define (fuse-block-compare-branches instrs uses)
+  ;; The cmp-branch doing both instr and the branch after it, or #f.
+  (define (fuse instr branch)
+    (match (list (fusable-comparison instr) branch)
+      (((op dst lhs rhs) ('branch-if test then-label else-label))
+       (and (eq? dst test)
+            (= 1 (hash-table-ref/default uses dst 0))
+            `(cmp-branch ,op ,lhs ,rhs ,then-label ,else-label)))
+      (_ #f)))
   (let loop ((rest instrs) (result '()))
-    (cond
-     ((null? rest) (reverse result))
-     ((and (pair? (cdr rest))
-           (fusable-comparison (car rest))
-           (eq? (car (cadr rest)) 'branch-if))
-      (let ((cmp (fusable-comparison (car rest)))
-            (branch (cadr rest)))
-        (if (and (eq? (cadr cmp) (cadr branch))
-                 (= 1 (hash-table-ref/default uses (cadr cmp) 0)))
-            (loop (cddr rest)
-                  (cons `(cmp-branch ,(car cmp) ,(caddr cmp) ,(cadddr cmp)
-                                     ,(caddr branch) ,(cadddr branch))
-                        result))
-            (loop (cdr rest) (cons (car rest) result)))))
-     (else (loop (cdr rest) (cons (car rest) result))))))
+    (match rest
+      (() (reverse result))
+      ((instr branch . more)
+       (=> unfused)
+       (let ((fused (fuse instr branch)))
+         (if fused
+             (loop more (cons fused result))
+             (unfused))))
+      ((instr . more) (loop more (cons instr result))))))
 
 (define (fuse-compare-branches proc)
   (let ((uses (count-variable-uses (machine-procedure-blocks proc))))
@@ -1306,27 +1282,31 @@
 
 ;; (move a b) immediately followed by (move b a) leaves both unchanged, so
 ;; the second is dropped. Allocation already removes (move a a).
-(define (move-like? instr)
-  (memq (car instr) '(move move-out)))
-
 (define (stack-arg-operand? operand)
-  (and (pair? operand) (eq? (car operand) 'stack-arg)))
+  (match operand
+    (('stack-arg _) #t)
+    (_ #f)))
+
+;; True when instr moves back what prev just moved.
+(define (undoes-move? prev instr)
+  (match (list prev instr)
+    ((((or 'move 'move-out) a b) ((or 'move 'move-out) b* a*))
+     (and (equal? a a*)
+          (equal? b b*)
+          ;; a stack-arg is read from the incoming area but written to the
+          ;; outgoing one, so the pair is not a round trip
+          (not (stack-arg-operand? a))
+          (not (stack-arg-operand? b))))
+    (_ #f)))
 
 (define (drop-redundant-moves instrs)
   (let loop ((rest instrs) (result '()))
-    (cond
-     ((null? rest) (reverse result))
-     ((and (pair? result)
-           (move-like? (car rest))
-           (move-like? (car result))
-           (equal? (cadr (car rest)) (caddr (car result)))
-           (equal? (caddr (car rest)) (cadr (car result)))
-           ;; a stack-arg is read from the incoming area but written to the
-           ;; outgoing one, so the pair is not a round trip
-           (not (stack-arg-operand? (cadr (car rest))))
-           (not (stack-arg-operand? (caddr (car rest)))))
-      (loop (cdr rest) result))
-     (else (loop (cdr rest) (cons (car rest) result))))))
+    (match rest
+      (() (reverse result))
+      ((instr . more)
+       (if (and (pair? result) (undoes-move? (car result) instr))
+           (loop more result)
+           (loop more (cons instr result)))))))
 
 ;;; ── Peephole: jump-only blocks ─────────────────────────────────────────────
 ;;
@@ -1336,22 +1316,17 @@
 ;; block, a trampoline cycle (L: jump L), and a block the previous one falls
 ;; into are all left alone.
 
-(define (terminator-instruction? instr)
-  (memq (car instr)
-        '(jump branch-if cmp-branch ret tail-call-indirect tail-call-label)))
-
 (define (jump-only-target block)
-  (let ((instrs (machine-block-instructions block)))
-    (and (machine-block-label block)
-         (pair? instrs)
-         (null? (cdr instrs))
-         (eq? (car (car instrs)) 'jump)
-         (cadr (car instrs)))))
+  (and (machine-block-label block)
+       (match (machine-block-instructions block)
+         ((('jump target)) target)
+         (_ #f))))
 
 (define (ends-in-terminator? block)
   (let ((instrs (machine-block-instructions block)))
     (and (pair? instrs)
-         (terminator-instruction? (list-ref instrs (- (length instrs) 1))))))
+         (terminator-instruction? final-instruction
+                                  (list-ref instrs (- (length instrs) 1))))))
 
 (define (remove-jump-only-blocks blocks)
   (let* ((vec (list->vector blocks))
@@ -1392,27 +1367,19 @@
                       (vector-set! new-index i next)
                       (when label (hash-table-set! label-index label next))
                       (loop (+ i 1) (+ next 1)))))))
-          (letrec ((retarget (lambda (label) (follow label)))
-                   (successor
+          (letrec ((successor
                     (lambda (i)
                       (let ((label (machine-block-label (vector-ref vec i))))
                         (if (and label (hash-table-exists? forward label))
                             (hash-table-ref label-index (follow label))
                             (vector-ref new-index i)))))
+                   ;; Points every branch past the trampolines.
                    (rewrite
                     (lambda (instr)
-                      (case (car instr)
-                        ((jump) `(jump ,(retarget (cadr instr))))
-                        ((branch-if)
-                         `(branch-if ,(cadr instr)
-                                     ,(retarget (caddr instr))
-                                     ,(retarget (cadddr instr))))
-                        ((cmp-branch)
-                         `(cmp-branch ,(cadr instr) ,(caddr instr)
-                                      ,(cadddr instr)
-                                      ,(retarget (car (cddddr instr)))
-                                      ,(retarget (cadr (cddddr instr)))))
-                        (else instr)))))
+                      (map-operands final-instruction instr
+                                    (lambda (operand) operand)
+                                    (lambda (operand) operand)
+                                    follow))))
             (let loop ((i (- count 1)) (result '()))
               (if (< i 0)
                   result
@@ -1449,11 +1416,10 @@
   (let ((n (length instrs)))
     (and (>= n 4)
          (let ((tail (list-tail instrs (- n 4))))
-           (and (equal? (car tail) '(gc-pop-frame))
-                (eq? (car (cadr tail)) 'restore-callee-saved)
-                (eq? (car (caddr tail)) 'deallocate-frame)
-                (equal? (cadddr tail) '(ret))
-                tail)))))
+           (match tail
+             ((('gc-pop-frame) ('restore-callee-saved _) ('deallocate-frame _) ('ret))
+              tail)
+             (_ #f))))))
 
 (define (without-last instrs k)
   (reverse (list-tail (reverse instrs) k)))
@@ -1701,14 +1667,14 @@
           hash))))
 
 (define (encode-immediate value)
-  (cond
-    ((null? value) null-immediate)
-    ((eq? value #f) false-immediate)
-    ((eq? value #t) true-immediate)
-    ((number? value) (ash value fixnum-shift))
-    ((quoted-symbol-expr? value)
-     (+ (ash (intern-symbol! (cadr value)) fixnum-shift) symbol-tag))
-    (else (error "Expected immediate value" value))))
+  (match value
+    (() null-immediate)
+    (#f false-immediate)
+    (#t true-immediate)
+    ((? number?) (ash value fixnum-shift))
+    (('quote (? symbol? sym))
+     (+ (ash (intern-symbol! sym) fixnum-shift) symbol-tag))
+    (_ (error "Expected immediate value" value))))
 
 (define (immediate->string value)
   (number->string (encode-immediate value)))
@@ -1746,51 +1712,45 @@
                                     (number->string chunk3) ", lsl #48")))))
 
 (define (emit-load-operand port target operand proc)
-  (cond
-    ((literal-expr? operand)
+  (match operand
+    ((? literal-expr?)
      (emit-load-immediate port target (encode-immediate operand)))
-    ((register-operand? operand)
+    (((or 'register 'arg-register) _)
      (let ((src (register-name operand)))
        (when (not (string=? target src))
          (emit-asm-line port
                         (string-append "    mov " target ", " src)))))
-    ((and (pair? operand) (eq? (car operand) 'stack-slot))
-      (emit-asm-line port
-                     (string-append "    ldr " target ", [sp, #"
-                                    (number->string
-                                    (stack-slot-offset proc (cadr operand)))
+    (('stack-slot index)
+     (emit-asm-line port
+                    (string-append "    ldr " target ", [sp, #"
+                                   (number->string (stack-slot-offset proc index))
                                    "]")))
-    ((and (pair? operand) (eq? (car operand) 'stack-arg))
+    (('stack-arg index)
      (emit-asm-line port
                     (string-append "    ldr " target ", [x29, #"
-                                   (number->string
-                                    (incoming-stack-arg-offset (cadr operand)))
+                                   (number->string (incoming-stack-arg-offset index))
                                    "]")))
-    (else
-     (error "Unsupported source operand in assembly emission" operand))))
+    (_ (error "Unsupported source operand in assembly emission" operand))))
 
 (define (emit-store-operand port source operand proc)
-  (cond
-    ((register-operand? operand)
+  (match operand
+    (((or 'register 'arg-register) _)
      (let ((dst (register-name operand)))
        (when (not (string=? source dst))
          (emit-asm-line port
                         (string-append "    mov " dst ", " source)))))
-    ((and (pair? operand) (eq? (car operand) 'stack-slot))
+    (('stack-slot index)
+     (emit-asm-line port
+                    (string-append "    str " source ", [sp, #"
+                                   (number->string (stack-slot-offset proc index))
+                                   "]")))
+    (('stack-arg index)
      (emit-asm-line port
                     (string-append "    str " source ", [sp, #"
                                    (number->string
-                                    (stack-slot-offset proc (cadr operand)))
+                                    (+ (procedure-outgoing-base proc) (* 8 index)))
                                    "]")))
-    ((and (pair? operand) (eq? (car operand) 'stack-arg))
-     (emit-asm-line port
-                    (string-append "    str " source ", [sp, #"
-                                   (number->string
-                                    (+ (procedure-outgoing-base proc)
-                                       (* 8 (cadr operand))))
-                                   "]")))
-    (else
-     (error "Unsupported destination operand in assembly emission" operand))))
+    (_ (error "Unsupported destination operand in assembly emission" operand))))
 
 ;; Register destinations load straight into place and register sources store
 ;; straight out; only memory-to-memory and literal-to-memory go through x9.
@@ -1867,7 +1827,7 @@
 
 (define (emit-unsafe-pair-load port dst operand offset checked-helper proc)
   (if (eq? unsafe-pair-load-mode 'debug-assert)
-      (emit-runtime-unary-call port checked-helper dst operand proc)
+      (emit-runtime-call port checked-helper dst (list operand) proc)
       (begin
         (emit-load-operand port "x9" operand proc)
         (emit-asm-line port
@@ -1879,8 +1839,14 @@
                                       "]"))
         (emit-store-operand port "x10" dst proc))))
 
-(define (emit-runtime-unary-call port helper dst operand proc)
-  (emit-load-operand port "x0" operand proc)
+;; Calls a runtime helper with operands in x0, x1, ..., and stores its result
+;; to dst.
+(define (emit-runtime-call port helper dst operands proc)
+  (for-each (lambda (operand index)
+              (emit-load-operand port (string-append "x" (number->string index))
+                                 operand proc))
+            operands
+            (iota (length operands)))
   (emit-asm-line port (string-append "    bl " helper))
   (emit-store-operand port "x0" dst proc))
 
@@ -2061,7 +2027,7 @@
 ;; belongs to pairs alone.
 (define (emit-checked-pair-load port dst operand offset helper proc)
   (if (literal-expr? operand)
-      (emit-runtime-unary-call port helper dst operand proc)
+      (emit-runtime-call port helper dst (list operand) proc)
       (let ((slow (new-slow-stub!
                    (lambda ()
                      (emit-load-operand port "x0" operand proc)
@@ -2208,7 +2174,8 @@
   'done)
 
 (define (register-name operand)
-  (symbol->string (cadr operand)))
+  (match operand
+    (((or 'register 'arg-register) reg) (symbol->string reg))))
 
 (define (emit-alloc-closure port dst proc-name arity captures proc)
   (let ((count (length captures)))
@@ -2289,184 +2256,125 @@
                                 (asm-name proc-name))))
 
 (define (emit-machine-instruction port instr proc next-label)
-  (case (car instr)
-    ((allocate-frame)
-     (emit-asm-line port "    stp x29, x30, [sp, #-16]!")
-     (emit-asm-line port "    mov x29, sp")
-     (when (> (cadr instr) 0)
-       (emit-asm-line port
-                      (string-append "    sub sp, sp, #"
-                                     (number->string (cadr instr))))))
-    ((save-callee-saved)
+  (define (line text) (emit-asm-line port text))
+  (define (runtime-call helper dst . operands)
+    (emit-runtime-call port helper dst operands proc))
+  (match instr
+    (('allocate-frame size)
+     (line "    stp x29, x30, [sp, #-16]!")
+     (line "    mov x29, sp")
+     (when (> size 0)
+       (line (string-append "    sub sp, sp, #" (number->string size)))))
+    (('save-callee-saved registers)
      (for-each
       (lambda (reg)
-        (emit-asm-line port
-                       (string-append "    str "
-                                      (symbol->string reg)
-                                      ", [sp, #"
-                                      (number->string
-                                       (saved-register-offset proc reg))
-                                       "]")))
-       (cadr instr)))
-    ((init-frame-slots)
-     (let loop ((index 0))
-       (if (= index (cadr instr))
-           'done
-           (begin
-             (emit-asm-line port
-                            (string-append "    str xzr, [sp, #"
-                                           (number->string
-                                            (stack-slot-offset proc index))
-                                           "]"))
-             (loop (+ index 1))))))
-    ((gc-push-frame)
-     (emit-procedure-descriptor-address port "x9" (cadr instr))
+        (line (string-append "    str " (symbol->string reg) ", [sp, #"
+                             (number->string (saved-register-offset proc reg))
+                             "]")))
+      registers))
+    (('init-frame-slots count)
+     (for-each
+      (lambda (index)
+        (line (string-append "    str xzr, [sp, #"
+                             (number->string (stack-slot-offset proc index))
+                             "]")))
+      (iota count)))
+    (('gc-push-frame name)
+     (emit-procedure-descriptor-address port "x9" name)
      (emit-procedure-address port "x10" 'hop_gc_top_frame)
-     (emit-asm-line port "    ldr x11, [x10]")
-     (emit-asm-line port "    str x11, [x29, #-16]")
-     (emit-asm-line port "    str x9, [x29, #-8]")
-     (emit-asm-line port "    mov x11, x29")
-     (emit-asm-line port "    str x11, [x10]"))
-    ((gc-pop-frame)
+     (line "    ldr x11, [x10]")
+     (line "    str x11, [x29, #-16]")
+     (line "    str x9, [x29, #-8]")
+     (line "    mov x11, x29")
+     (line "    str x11, [x10]"))
+    (('gc-pop-frame)
      (emit-procedure-address port "x9" 'hop_gc_top_frame)
-     (emit-asm-line port "    ldr x10, [x29, #-16]")
-     (emit-asm-line port "    str x10, [x9]"))
-    ((restore-callee-saved)
+     (line "    ldr x10, [x29, #-16]")
+     (line "    str x10, [x9]"))
+    (('restore-callee-saved registers)
      (for-each
       (lambda (reg)
-        (emit-asm-line port
-                       (string-append "    ldr "
-                                      (symbol->string reg)
-                                      ", [sp, #"
-                                      (number->string
-                                       (saved-register-offset proc reg))
-                                       "]")))
-      (cadr instr)))
-    ((deallocate-frame)
-     (when (> (cadr instr) 0)
-       (emit-asm-line port
-                      (string-append "    add sp, sp, #"
-                                     (number->string (cadr instr)))))
-     (emit-asm-line port "    ldp x29, x30, [sp], #16"))
-    ((move move-out)
-     (emit-move port (cadr instr) (caddr instr) proc))
-    ((binop)
-     (emit-binop port
-                 (cadr instr)
-                 (caddr instr)
-                 (cadddr instr)
-                 (car (cddddr instr))
-                 proc))
-    ((safe-binop)
-     (emit-safe-binop port
-                      (cadr instr)
-                      (caddr instr)
-                      (cadddr instr)
-                      (car (cddddr instr))
-                      proc))
-    ((alloc-box)
-      (emit-runtime-unary-call port "_hop_alloc_box" (cadr instr) (caddr instr) proc))
-    ((alloc-pair)
-      (emit-inline-alloc-pair port (cadr instr) (caddr instr) (cadddr instr) proc))
-    ((alloc-vector)
-      (emit-load-operand port "x0" (caddr instr) proc)
-      (emit-load-operand port "x1" (cadddr instr) proc)
-      (emit-asm-line port "    bl _hop_alloc_vector")
-      (emit-store-operand port "x0" (cadr instr) proc))
-    ((vector-length)
-      (emit-runtime-unary-call port "_hop_vector_length" (cadr instr) (caddr instr) proc))
-    ((vector-ref)
-      (emit-load-operand port "x0" (caddr instr) proc)
-      (emit-load-operand port "x1" (cadddr instr) proc)
-      (emit-asm-line port "    bl _hop_vector_ref")
-      (emit-store-operand port "x0" (cadr instr) proc))
-    ((vector-set!)
-      (emit-load-operand port "x0" (caddr instr) proc)
-      (emit-load-operand port "x1" (cadddr instr) proc)
-      (emit-load-operand port "x2" (cadddr (cdr instr)) proc)
-      (emit-asm-line port "    bl _hop_vector_set")
-      (emit-store-operand port "x0" (cadr instr) proc))
-    ((is-vector)
-      (emit-tag-compare port (caddr instr) vector-tag proc)
-      (emit-bool-result port "eq" (cadr instr) proc))
-    ((load-box)
-       (emit-load-box-address port (caddr instr) proc)
-       (emit-asm-line port "    ldr x10, [x9, #8]")
-       (emit-store-operand port "x10" (cadr instr) proc))
-    ((load-closure-env)
-      (emit-load-closure-address port (caddr instr) proc)
-      (emit-asm-line port
-                     (string-append "    ldr x10, [x9, #"
-                                    (number->string (+ 16 (* 8 (cadddr instr))))
-                                    "]"))
-      (emit-store-operand port "x10" (cadr instr) proc))
-    ((load-global)
-      (emit-runtime-global-read port (cadr instr) (caddr instr) proc))
-    ((load-car)
-      (emit-checked-pair-load port (cadr instr) (caddr instr) 8 "_hop_car" proc))
-    ((load-cdr)
-      (emit-checked-pair-load port (cadr instr) (caddr instr) 16 "_hop_cdr" proc))
-    ((unsafe-load-car)
-      (emit-unsafe-pair-load port (cadr instr) (caddr instr) 8 "_hop_car" proc))
-    ((unsafe-load-cdr)
-      (emit-unsafe-pair-load port (cadr instr) (caddr instr) 16 "_hop_cdr" proc))
-    ((is-pair)
-      (emit-tag-compare port (caddr instr) pair-tag proc)
-      (emit-bool-result port "eq" (cadr instr) proc))
-    ((is-null)
-      (emit-immediate-compare port (caddr instr) null-immediate proc)
-      (emit-bool-result port "eq" (cadr instr) proc))
-    ((is-symbol)
-      (emit-tag-compare port (caddr instr) symbol-tag proc)
-      (emit-bool-result port "eq" (cadr instr) proc))
-    ((store-box)
-        (emit-load-box-address port (cadr instr) proc)
-        (emit-load-operand port "x10" (caddr instr) proc)
-        (emit-asm-line port "    str x10, [x9, #8]"))
-    ((store-global)
-      (emit-runtime-global-write port (cadr instr) (caddr instr) proc))
-    ((alloc-closure)
-     (emit-alloc-closure port (cadr instr) (caddr instr) (cadddr instr) (cddddr instr) proc))
-    ((alloc-closure-variadic)
-     (emit-alloc-closure-variadic port (cadr instr) (caddr instr) (cadddr instr) (cddddr instr) proc))
-    ((call-indirect)
-     (emit-call-helper port (cadr instr) #f))
-    ((call-label)
-      (emit-call-label port (cadr instr) #f))
-    ((tail-call-indirect)
-     (emit-call-helper port (cadr instr) #t))
-    ((tail-call-label)
-      (emit-call-label port (cadr instr) #t))
-    ((branch-if)
-      (emit-immediate-compare port (cadr instr) false-immediate proc)
-      (emit-conditional-branch port "ne" "eq" (caddr instr) (cadddr instr)
-                               next-label))
-    ((cmp-branch)
-      (when (memq (cadr instr) '(safe-= safe-< safe->))
-        (emit-safe-compare-guard port (cadr instr) (caddr instr) (cadddr instr) proc))
-      (emit-compare port (caddr instr) (cadddr instr) proc)
-      (let ((condition (comparison-condition (cadr instr))))
-        (emit-conditional-branch port (car condition) (cdr condition)
-                                 (car (cddddr instr))
-                                 (cadr (cddddr instr))
-                                 next-label)))
-    ((jump)
-     (unless (eq? (cadr instr) next-label)
-       (emit-asm-line port
-                      (string-append "    b L"
-                                     (symbol->string (cadr instr))))))
-    ((ret)
-     (emit-asm-line port "    ret"))
-    (else
-     (error "Unsupported machine instruction in assembly emission" instr))))
+        (line (string-append "    ldr " (symbol->string reg) ", [sp, #"
+                             (number->string (saved-register-offset proc reg))
+                             "]")))
+      registers))
+    (('deallocate-frame size)
+     (when (> size 0)
+       (line (string-append "    add sp, sp, #" (number->string size))))
+     (line "    ldp x29, x30, [sp], #16"))
+    (((or 'move 'move-out) dst src) (emit-move port dst src proc))
+    (('binop op dst lhs rhs) (emit-binop port op dst lhs rhs proc))
+    (('safe-binop op dst lhs rhs) (emit-safe-binop port op dst lhs rhs proc))
+    (('alloc-box dst x) (runtime-call "_hop_alloc_box" dst x))
+    (('alloc-pair dst a d) (emit-inline-alloc-pair port dst a d proc))
+    (('alloc-vector dst size fill) (runtime-call "_hop_alloc_vector" dst size fill))
+    (('vector-length dst v) (runtime-call "_hop_vector_length" dst v))
+    (('vector-ref dst v index) (runtime-call "_hop_vector_ref" dst v index))
+    (('vector-set! dst v index x) (runtime-call "_hop_vector_set" dst v index x))
+    (('is-vector dst x)
+     (emit-tag-compare port x vector-tag proc)
+     (emit-bool-result port "eq" dst proc))
+    (('load-box dst box)
+     (emit-load-box-address port box proc)
+     (line "    ldr x10, [x9, #8]")
+     (emit-store-operand port "x10" dst proc))
+    (('load-closure-env dst closure slot)
+     (emit-load-closure-address port closure proc)
+     (line (string-append "    ldr x10, [x9, #"
+                          (number->string (+ 16 (* 8 slot)))
+                          "]"))
+     (emit-store-operand port "x10" dst proc))
+    (('load-global dst label) (emit-runtime-global-read port dst label proc))
+    (('load-car dst x) (emit-checked-pair-load port dst x 8 "_hop_car" proc))
+    (('load-cdr dst x) (emit-checked-pair-load port dst x 16 "_hop_cdr" proc))
+    (('unsafe-load-car dst x) (emit-unsafe-pair-load port dst x 8 "_hop_car" proc))
+    (('unsafe-load-cdr dst x) (emit-unsafe-pair-load port dst x 16 "_hop_cdr" proc))
+    (('is-pair dst x)
+     (emit-tag-compare port x pair-tag proc)
+     (emit-bool-result port "eq" dst proc))
+    (('is-null dst x)
+     (emit-immediate-compare port x null-immediate proc)
+     (emit-bool-result port "eq" dst proc))
+    (('is-symbol dst x)
+     (emit-tag-compare port x symbol-tag proc)
+     (emit-bool-result port "eq" dst proc))
+    (('store-box box x)
+     (emit-load-box-address port box proc)
+     (emit-load-operand port "x10" x proc)
+     (line "    str x10, [x9, #8]"))
+    (('store-global label x) (emit-runtime-global-write port label x proc))
+    (('alloc-closure dst proc-name arity . captures)
+     (emit-alloc-closure port dst proc-name arity captures proc))
+    (('alloc-closure-variadic dst proc-name k . captures)
+     (emit-alloc-closure-variadic port dst proc-name k captures proc))
+    (('call-indirect argc) (emit-call-helper port argc #f))
+    (('call-label proc-name) (emit-call-label port proc-name #f))
+    (('tail-call-indirect argc) (emit-call-helper port argc #t))
+    (('tail-call-label proc-name) (emit-call-label port proc-name #t))
+    (('branch-if test then-label else-label)
+     (emit-immediate-compare port test false-immediate proc)
+     (emit-conditional-branch port "ne" "eq" then-label else-label next-label))
+    (('cmp-branch op lhs rhs then-label else-label)
+     (when (memq op '(safe-= safe-< safe->))
+       (emit-safe-compare-guard port op lhs rhs proc))
+     (emit-compare port lhs rhs proc)
+     (match (comparison-condition op)
+       ((condition . inverse)
+        (emit-conditional-branch port condition inverse then-label else-label
+                                 next-label))))
+    (('jump target)
+     (unless (eq? target next-label)
+       (line (string-append "    b L" (symbol->string target)))))
+    (('ret) (line "    ret"))
+    (_ (error "Unsupported machine instruction in assembly emission" instr))))
 
 (define (emit-machine-block port block proc first? next-label)
   (define (entry-setup-instruction? instr)
-    (and (pair? instr)
-         (or (memq (car instr) '(allocate-frame save-callee-saved init-frame-slots gc-push-frame))
-              (and (eq? (car instr) 'move)
-                   (pair? (caddr instr))
-                   (memq (car (caddr instr)) '(arg-register incoming-stack-arg))))))
+    (match instr
+      (((or 'allocate-frame 'save-callee-saved 'init-frame-slots 'gc-push-frame) _)
+       #t)
+      (('move _ ('arg-register _)) #t)
+      (_ #f)))
   (let* ((instrs (machine-block-instructions block))
          (prologue
           (if first?
